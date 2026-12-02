@@ -806,7 +806,10 @@ export class WhatsAppService {
           } catch {}
 
           try {
-            const handler = w.AuthStore?.OfflineMessageHandler;
+            const handler =
+              (typeof w.require === 'function'
+                ? w.require('WAWebOfflineHandler')?.OfflineMessageHandler
+                : null) || w.AuthStore?.OfflineMessageHandler;
             if (handler && typeof handler.getOfflineDeliveryProgress === 'function') {
               const p = Number(handler.getOfflineDeliveryProgress());
               if (!Number.isNaN(p) && p >= 0 && p <= 100) {
