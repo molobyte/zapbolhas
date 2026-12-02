@@ -1453,15 +1453,33 @@ function registerIpcHandlers() {
 
   ipcMain.handle('wa:read-clipboard-image', async () => {
     try {
-      const img = clipboard.readImage();
-      if (!img || img.isEmpty()) {
-        return null;
+      const items = await clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith('image/'));
+        if (imgType) {
+          const blob = (await item.getType(imgType)) as Blob;
+          if (blob && typeof blob.arrayBuffer === 'function') {
+            const arrayBuf = await blob.arrayBuffer();
+            if (arrayBuf.byteLength > 0) {
+              const buf = Buffer.from(arrayBuf);
+              const ext =
+                imgType.includes('jpeg') || imgType.includes('jpg')
+                  ? 'jpg'
+                  : imgType.includes('webp')
+                  ? 'webp'
+                  : imgType.includes('gif')
+                  ? 'gif'
+                  : 'png';
+              return {
+                dataUrl: `data:${imgType};base64,${buf.toString('base64')}`,
+                mediaType: 'image' as const,
+                filename: `clipboard.${ext}`,
+              };
+            }
+          }
+        }
       }
-      return {
-        dataUrl: img.toDataURL(),
-        mediaType: 'image' as const,
-        filename: 'clipboard.png',
-      };
+      return null;
     } catch (err) {
       console.error('[main] Erro ao ler imagem da área de transferência:', err);
       return null;
