@@ -10,12 +10,12 @@ O aplicativo opera como um overlay transparente sempre visível (`Always on Top`
 ## 2. Stack Tecnológica Obrigatória
 Para garantir transparência nativa no sistema operacional, passagem de cliques (click-through) nas áreas vazias e fidelidade visual idêntica ao WhatsApp Web Dark Mode:
 
-* **Runtime / Shell Desktop:** Electron (última versão estável)
-* **Frontend Framework:** React 18+ com TypeScript (empacotado via Vite)
-* **Estilização:** Tailwind CSS + Lucide React (ícones equivalentes ao WhatsApp)
-* **Animações de Bolhas e Popovers:** Framer Motion (transições suaves de entrada/saída e efeito *spring*)
-* **Motor do WhatsApp (Backend no Electron Main Process):** `whatsapp-web.js` (com `LocalAuth` para manter a sessão salva sem precisar ler QR Code toda vez) + `qrcode` (para renderizar o QR Code no primeiro login).
-* **Gerenciamento de Estado (Frontend):** Zustand
+* **Runtime / Shell Desktop:** Electron 45 (última versão estável)
+* **Frontend Framework:** React 19 com TypeScript 7 (empacotado via Vite 8)
+* **Estilização:** Tailwind CSS 4 (`@tailwindcss/vite`) + Lucide React 1.x (ícones equivalentes ao WhatsApp)
+* **Animações de Bolhas e Popovers:** Framer Motion 14 (transições suaves de entrada/saída e efeito *spring*)
+* **Motor do WhatsApp (Backend no Electron Main Process):** `whatsapp-web.js` 1.34.x (com `LocalAuth` para manter a sessão salva sem precisar ler QR Code toda vez) + `qrcode` (para renderizar o QR Code no primeiro login).
+* **Gerenciamento de Estado (Frontend):** Zustand 5
 
 ---
 
@@ -154,8 +154,8 @@ whatsapp-bubbles/
 │   ├── App.tsx                 # Gerenciador de layout e gatilhos de MouseEnter/MouseLeave
 │   └── main.tsx
 ├── package.json
-├── tailwind.config.js
 ├── tsconfig.json
+├── tsconfig.electron.json
 └── vite.config.ts
 ```
 

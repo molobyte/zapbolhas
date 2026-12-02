@@ -1,6 +1,35 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+@theme {
+  --color-wa-green: #25D366;
+  --color-wa-teal: #00A884;
+  --color-wa-quote-accent: #06CF9C;
+  --color-wa-badge-red: #EF4444;
+  --color-wa-panel-bg: #111B21;
+  --color-wa-popover-bg: #182229;
+  --color-wa-hover-bg: #202C33;
+  --color-wa-chat-bg: #0B141A;
+  --color-wa-msg-in: #202C33;
+  --color-wa-msg-out: #005C4B;
+  --color-wa-quote-in: #1D282F;
+  --color-wa-quote-out: #025144;
+  --color-wa-input-bar: #202C33;
+  --color-wa-input-field: #2A3942;
+  --color-wa-text-primary: #E9EDEF;
+  --color-wa-text-secondary: #8696A0;
+  --color-wa-text-input: #D1D7DB;
+  --color-wa-border-subtle: #222D34;
+  --color-wa-check-blue: #53BDEB;
+
+  --font-sans: "Segoe UI", Roboto, Helvetica, Arial, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+}
+
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+}
 
 html,
 body,

@@ -3,10 +3,11 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows_11-Ready-0078D4?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 11 Ready" />
-  <img src="https://img.shields.io/badge/Electron-33-47848F?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 33" />
-  <img src="https://img.shields.io/badge/React-18-61DAFB?style=for-the-badge&logo=react&logoColor=black" alt="React 18" />
-  <img src="https://img.shields.io/badge/TypeScript-5-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript 5" />
-  <img src="https://img.shields.io/badge/TailwindCSS-3-38B2AC?style=for-the-badge&logo=tailwind-css&logoColor=white" alt="Tailwind CSS" />
+  <img src="https://img.shields.io/badge/Electron-45-47848F?style=for-the-badge&logo=electron&logoColor=white" alt="Electron 45" />
+  <img src="https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black" alt="React 19" />
+  <img src="https://img.shields.io/badge/TypeScript-7-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript 7" />
+  <img src="https://img.shields.io/badge/TailwindCSS-4-38B2AC?style=for-the-badge&logo=tailwind-css&logoColor=white" alt="Tailwind CSS 4" />
+  <img src="https://img.shields.io/badge/Vite-8-646CFF?style=for-the-badge&logo=vite&logoColor=white" alt="Vite 8" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="MIT License" />
 </p>
 
@@ -162,16 +163,16 @@ Controle total sobre o comportamento e visual do aplicativo na sua área de trab
 ```
 
 - **Pass-Through de Cliques Dinâmico:** O overlay ocupa a tela inteira com transparência nativa. Sempre que o cursor do mouse passa sobre uma bolha ou janela ativa, o renderer emite um evento IPC para ativar a captura de cliques (`setIgnoreMouseEvents(false)`). Ao sair, o evento desativa a captura, permitindo clicar nos aplicativos abaixo sem qualquer barreira.
-- **Front-end Moderno:** Construído em **React 18** com tipagem estrita em **TypeScript**, estilização utilitária com **Tailwind CSS** e animações fluidas baseadas em física via **Framer Motion**.
-- **Gerenciamento de Estado:** **Zustand** para orquestração ultraleve de chats ativos, bolhas ancoradas, badges de mensagens não lidas e preferências do usuário sincronizadas via IPC entre janelas.
-- **Backend WhatsApp:** Alimentado pela biblioteca **whatsapp-web.js**, garantindo criptografia ponta a ponta, envio de áudios em formato de voz OGG Opus, stickers, mídias HD e grupos.
+- **Front-end Moderno:** Construído em **React 19** com tipagem estrita em **TypeScript 7**, empacotamento ultrarrápido com **Vite 8** (Rolldown), estilização utilitária com **Tailwind CSS 4**, ícones **Lucide React 1.x** e animações fluidas baseadas em física via **Framer Motion 14**.
+- **Gerenciamento de Estado:** **Zustand 5** para orquestração ultraleve de chats ativos, bolhas ancoradas, badges de mensagens não lidas e preferências do usuário sincronizadas via IPC entre janelas.
+- **Desktop & Backend WhatsApp:** Executado em **Electron 45** e alimentado pela biblioteca **whatsapp-web.js 1.34.x**, garantindo criptografia ponta a ponta, envio de áudios em formato de voz OGG Opus, figurinhas com áudio, mídias HD e grupos.
 
 ---
 
 ## 🚀 Como Começar
 
 ### Pré-requisitos
-- **Node.js** (versão 18 ou superior)
+- **Node.js** (versão `20.19+`, `22.12+` ou `24+`)
 - **npm** ou **yarn**
 - **Google Chrome** instalado (para a engine do Chromium utilizada pelo WhatsApp Web)
 - Sistema Operacional: **Windows 10** ou **Windows 11**

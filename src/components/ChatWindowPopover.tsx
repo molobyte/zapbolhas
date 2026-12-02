@@ -108,10 +108,10 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
   const [trackedMentions, setTrackedMentions] = useState<Map<string, TrackedMentionData>>(new Map());
   const [zoom, setZoom] = useState(1);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
-  const highlightTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const isScrollingToBottomRef = useRef(false);
-  const scrollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const scrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Estados para Sidebar do Contato, Pesquisa e Seleção de Mensagens
   const [showContactSidebar, setShowContactSidebar] = useState(false);
@@ -135,7 +135,7 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [isDeletingMessages, setIsDeletingMessages] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -182,7 +182,7 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
-  const recordTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const recordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const recordedWaveformRef = useRef<number[]>([]);
 
@@ -296,7 +296,7 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
   );
 
   const lastSentTypingTsRef = useRef<number>(0);
-  const stopTypingTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const stopTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
