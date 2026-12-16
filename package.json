@@ -28,7 +28,16 @@
   },
   "overrides": {
     "unzipper": "^0.12.5",
-    "basic-ftp": "^6.2.6"
+    "basic-ftp": "^6.2.6",
+    "archiver-utils": {
+      "glob@^10.0.0": "^14.0.9"
+    },
+    "app-builder-lib": {
+      "minimatch@^10.0.0": "^11.0.13"
+    },
+    "@electron/universal": {
+      "minimatch@^9.0.0": "^11.0.13"
+    }
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -40,7 +49,7 @@
     "concurrently": "^10.1.0",
     "cross-env": "^10.1.0",
     "electron": "^45.7.0",
-    "electron-builder": "^26.18.0",
+    "electron-builder": "^26.18.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.4",
