@@ -22,6 +22,7 @@ export const App: React.FC = () => {
     setWaStatus,
     setTypingByChat,
     applyRealWhatsAppChats,
+    applyUnreadSyncUpdates,
     receiveIncomingMessage,
     applyReactionUpdate,
     applyPollVoteUpdate,
@@ -148,6 +149,12 @@ export const App: React.FC = () => {
       }
     });
 
+    const unsubUnreadSync = api.onUnreadSync
+      ? api.onUnreadSync((updates) => {
+          applyUnreadSyncUpdates(updates);
+        })
+      : () => {};
+
     const unsubMsg = api.onMessageReceived((payload) => {
       receiveIncomingMessage(payload);
     });
@@ -220,6 +227,7 @@ export const App: React.FC = () => {
       unsubQr();
       unsubReady();
       unsubChats();
+      unsubUnreadSync();
       unsubMsg();
       unsubReaction();
       unsubPollVote();
@@ -239,6 +247,7 @@ export const App: React.FC = () => {
     setWaStatus,
     setTypingByChat,
     applyRealWhatsAppChats,
+    applyUnreadSyncUpdates,
     receiveIncomingMessage,
     applyReactionUpdate,
     applyPollVoteUpdate,

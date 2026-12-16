@@ -258,6 +258,7 @@ export interface BubbleItem {
   lastActivity?: number;
   isGroup?: boolean;
   hasMention?: boolean;
+  autoOpenedForUnread?: boolean;
 }
 
 export interface ViewingImageState {
@@ -323,6 +324,14 @@ export interface WaConnectionDetails {
 export interface IncomingMessagePayload {
   chat: ChatSummary;
   message: FormattedMessage;
+  alreadyRead?: boolean;
+}
+
+export interface ChatUnreadSyncItem {
+  chatId: string;
+  unreadCount: number;
+  isMarkedUnread: boolean;
+  hasMention?: boolean;
 }
 
 export interface GroupParticipant {
@@ -556,6 +565,7 @@ export interface ElectronAPI {
   onQr: (callback: (qrDataUrl: string) => void) => () => void;
   onReady: (callback: () => void) => () => void;
   onChatsLoaded: (callback: (chats: ChatSummary[]) => void) => () => void;
+  onUnreadSync?: (callback: (updates: ChatUnreadSyncItem[]) => void) => () => void;
   onMessageReceived: (callback: (payload: IncomingMessagePayload) => void) => () => void;
   onMessageDeleted?: (
     callback: (payload: { chatId: string; messageId: string; everyone: boolean }) => void

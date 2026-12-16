@@ -552,7 +552,11 @@ export class WhatsAppService {
   private myAvatarUrl = createInitialsAvatarDataUrl('Eu');
   private syncTimer: NodeJS.Timeout | null = null;
   private startupMonitorTimer: NodeJS.Timeout | null = null;
+  private offlineSettleTimer: NodeJS.Timeout | null = null;
+  private unreadRefreshTimer: NodeJS.Timeout | null = null;
   private isProbingStartup = false;
+  private isStabilizingInitialSync = false;
+  private isOfflineDeliveryActive = false;
   private initGeneration = 0;
   private hasEmittedInitialChats = false;
   private lastLoadingPercent: number | null = null;
@@ -1040,8 +1044,13 @@ export class WhatsAppService {
         probe.hasSynced ||
         (detectedPct !== null && detectedPct > 0);
 
-      // Se já está ready e existem conversas na memória mas ainda não emitimos, puxa agora!
-      if (this.status === 'ready' && !this.hasEmittedInitialChats && probe.chatsCount > 0) {
+      // Se já está ready (após estabilização inicial) e existem conversas na memória mas ainda não emitimos, puxa agora!
+      if (
+        this.status === 'ready' &&
+        !this.isStabilizingInitialSync &&
+        !this.hasEmittedInitialChats &&
+        probe.chatsCount > 0
+      ) {
         const chats = await this.getRecentChats();
         if (gen !== this.initGeneration) return;
         if (chats.length > 0) {
@@ -1198,6 +1207,16 @@ export class WhatsAppService {
       clearInterval(this.syncTimer);
       this.syncTimer = null;
     }
+    if (this.offlineSettleTimer) {
+      clearTimeout(this.offlineSettleTimer);
+      this.offlineSettleTimer = null;
+    }
+    if (this.unreadRefreshTimer) {
+      clearTimeout(this.unreadRefreshTimer);
+      this.unreadRefreshTimer = null;
+    }
+    this.isStabilizingInitialSync = false;
+    this.isOfflineDeliveryActive = false;
 
     const oldClient = this.client;
     this.client = null;
@@ -1280,6 +1299,8 @@ export class WhatsAppService {
 
     const gen = ++this.initGeneration;
     this.hasEmittedInitialChats = false;
+    this.isStabilizingInitialSync = false;
+    this.isOfflineDeliveryActive = false;
     this.lastLoadingPercent = null;
     this.lastProbeChatsCount = 0;
     this.lastProbeSocketState = null;
@@ -1961,22 +1982,27 @@ export class WhatsAppService {
     this.client.on('ready', async () => {
       if (gen !== this.initGeneration) return;
       this.qrDataUrl = null;
+      this.isStabilizingInitialSync = true;
       await this.patchWWebJSGetChatModel();
       if (gen !== this.initGeneration) return;
-      this.updateStatus('ready', null, {
-        stage: 'loading_chats',
-        title: 'Carregando suas conversas...',
-        detail: 'Conectado ao WhatsApp! Organizando a lista de conversas recentes...',
+
+      // Mantém status 'authenticated' durante a estabilização de leitura/fila offline
+      // para evitar que o app abra bolhas com contadores desatualizados de mensagens já lidas no celular.
+      this.updateConnectionDetails({
+        stage: 'syncing_messages',
+        title: 'Validando mensagens lidas...',
+        detail: 'Sincronizando mensagens e confirmações de leitura de outros dispositivos...',
         isConnected: true,
         hasSavedSession: true,
         canRetry: true,
         needsQrCode: false,
-        progressPercent: 100,
+        progressPercent: this.lastLoadingPercent,
         waWebState: 'CONNECTED',
         reason: null,
       });
-      await this.setupPresenceObserver();
-      this.emitToRenderer('wa:ready');
+
+      await this.setupPresenceObserver().catch(() => {});
+      await this.setupUnreadSyncObserver().catch(() => {});
 
       try {
         await (this.client as any).sendPresenceAvailable?.().catch?.(() => {});
@@ -1992,6 +2018,25 @@ export class WhatsAppService {
       } catch {
         // Ignore own pic error
       }
+
+      // Aguarda a entrega offline e os recibos de leitura (read-self / AppStateSync) do celular estabilizarem
+      await this.waitForInitialReadSyncToSettle(gen);
+      if (gen !== this.initGeneration) return;
+
+      this.isStabilizingInitialSync = false;
+      this.updateStatus('ready', null, {
+        stage: 'loading_chats',
+        title: 'Carregando suas conversas...',
+        detail: 'Conectado ao WhatsApp! Organizando a lista de conversas recentes...',
+        isConnected: true,
+        hasSavedSession: true,
+        canRetry: true,
+        needsQrCode: false,
+        progressPercent: 100,
+        waWebState: 'CONNECTED',
+        reason: null,
+      });
+      this.emitToRenderer('wa:ready');
 
       const emitChatsIfReady = (chats: FormattedChatSummary[]) => {
         if (gen !== this.initGeneration) return;
@@ -2019,8 +2064,8 @@ export class WhatsAppService {
       const chats = await this.getRecentChats();
       emitChatsIfReady(chats);
 
-      // Re-sincronizações rápidas após o boot inicial caso a agenda/IndexedDB do WhatsApp Web termine de hidratar alguns segundos depois do evento ready
-      for (const delayMs of [1800, 4200]) {
+      // Re-sincronizações pós-boot caso a agenda/IndexedDB ou recibos tardios do celular terminem de hidratar após o ready
+      for (const delayMs of [2200, 5500, 11000]) {
         setTimeout(async () => {
           if (gen === this.initGeneration && this.status === 'ready') {
             const hydratedChats = await this.getRecentChats();
@@ -2047,22 +2092,56 @@ export class WhatsAppService {
 
     this.client.on('message_create', async (msg) => {
       try {
+        if (gen !== this.initGeneration) return;
+        if (!this.hasEmittedInitialChats || this.isStabilizingInitialSync) return;
+
         const chatId = msg.fromMe ? msg.to : msg.from;
-        if (!chatId || chatId === 'status@broadcast') return;
+        if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@newsletter')) return;
+
+        // Durante entrega de fila offline após reconexão/retorno de suspensão, não dispara bolhas individuais;
+        // o lote final após estabilização sincronizará todas as conversas com estado de leitura atualizado.
+        if (this.isOfflineDeliveryActive) return;
+
+        const msgTsMs = Number(msg.timestamp || 0) * 1000;
+        const isOldOfflineMessage = msgTsMs > 0 && Date.now() - msgTsMs > 60_000;
+
+        if (!msg.fromMe && isOldOfflineMessage) {
+          await new Promise((r) => setTimeout(r, 450));
+          if (gen !== this.initGeneration || this.isOfflineDeliveryActive) return;
+        }
 
         const allChats = await this.getRecentChats();
         const targetChat = allChats.find((c) => c.id === chatId);
         if (!targetChat) return;
 
         // Só dispara criação de bolha/incremento de não lidas para mensagens recebidas (!msg.fromMe)
+        // que realmente ainda não foram lidas em outro dispositivo (celular/Web).
         if (!msg.fromMe) {
+          let alreadyRead = targetChat.unreadCount === 0 && !targetChat.isMarkedUnread;
+
+          // Para mensagem recente que chegou com unreadCount === 0, revalida rapidamente após 180ms
+          // para distinguir micro-atraso de incremento vs. leitura imediata no celular
+          if (alreadyRead && !isOldOfflineMessage) {
+            await new Promise((r) => setTimeout(r, 180));
+            if (gen !== this.initGeneration) return;
+            const liveState = await this.getLiveChatUnreadState(chatId);
+            if (liveState) {
+              targetChat.unreadCount = liveState.unreadCount;
+              targetChat.isMarkedUnread = liveState.isMarkedUnread;
+              alreadyRead = liveState.unreadCount === 0 && !liveState.isMarkedUnread;
+            }
+          }
+
           const recentMsgs = await this.getMessages(chatId, 5);
           const latestMsg = recentMsgs[recentMsgs.length - 1];
           if (latestMsg) {
             this.emitToRenderer('wa:message-received', {
               chat: targetChat,
               message: latestMsg,
+              alreadyRead,
             });
+          } else if (alreadyRead) {
+            this.emitToRenderer('wa:chats-loaded', allChats);
           }
         } else {
           this.emitToRenderer('wa:chats-loaded', allChats);
@@ -2334,6 +2413,16 @@ export class WhatsAppService {
         clearInterval(this.syncTimer);
         this.syncTimer = null;
       }
+      if (this.offlineSettleTimer) {
+        clearTimeout(this.offlineSettleTimer);
+        this.offlineSettleTimer = null;
+      }
+      if (this.unreadRefreshTimer) {
+        clearTimeout(this.unreadRefreshTimer);
+        this.unreadRefreshTimer = null;
+      }
+      this.isStabilizingInitialSync = false;
+      this.isOfflineDeliveryActive = false;
       this.qrDataUrl = null;
       const reasonStr = String(reason || '');
       const upper = reasonStr.toUpperCase();
@@ -3276,14 +3365,39 @@ export class WhatsAppService {
           }
 
           const isMuted = Boolean(c.mute?.expiration && c.mute.expiration !== 0);
-          const rawUnread = Number(c.unreadCount ?? 0);
-          const isMarkedUnread = Boolean(
-            c.markedAsUnread ||
-            c.markedUnread ||
-            rawUnread === -1 ||
-            rawUnread < 0
-          );
-          const unreadCount = isMarkedUnread ? -1 : (rawUnread > 0 ? rawUnread : 0);
+          const rawUnreadVal = Number(getProp(c, 'unreadCount') ?? c.unreadCount ?? 0);
+          const rawUnread = Number.isFinite(rawUnreadVal) ? rawUnreadVal : 0;
+          // No WhatsApp Web, unreadCount === -1 representa "marcado como não lido" manualmente;
+          // quando lido em outro dispositivo, o WhatsApp Web zera unreadCount para 0.
+          // Não confiar em flag local stale `markedAsUnread` quando rawUnread === 0.
+          const isMarkedUnread = rawUnread < 0;
+          let validatedUnread = isMarkedUnread ? -1 : (rawUnread > 0 ? rawUnread : 0);
+
+          // Validação cruzada com o histórico de mensagens da conversa:
+          // se o usuário já respondeu pelo celular (mensagem fromMe), mensagens anteriores a essa
+          // resposta já foram lidas; limita unreadCount ao total de recebidas após a última fromMe.
+          if (!isMarkedUnread && validatedUnread > 0 && msgs.length > 0) {
+            let lastFromMeIdx = -1;
+            for (let mi = msgs.length - 1; mi >= 0; mi--) {
+              if (msgs[mi]?.id?.fromMe) {
+                lastFromMeIdx = mi;
+                break;
+              }
+            }
+            if (lastFromMeIdx !== -1) {
+              let incomingAfterMyLastMsg = 0;
+              for (let mi = lastFromMeIdx + 1; mi < msgs.length; mi++) {
+                if (!msgs[mi]?.id?.fromMe) {
+                  incomingAfterMyLastMsg++;
+                }
+              }
+              if (incomingAfterMyLastMsg < validatedUnread) {
+                validatedUnread = incomingAfterMyLastMsg;
+              }
+            }
+          }
+
+          const unreadCount = validatedUnread;
 
           const unreadMentionCount = unreadCount > 0 ? Number(c.unreadMentionCount || 0) : 0;
           let hasMention = Boolean(isGroup && unreadCount > 0 && (c.hasUnreadMention || unreadMentionCount > 0));
@@ -7407,7 +7521,6 @@ export class WhatsAppService {
           }
 
           chat.unreadCount = -1;
-          chat.markedAsUnread = true;
         } catch (err) {
           console.error('[WhatsApp Web] markChatUnread internal error:', err);
         }
@@ -8183,6 +8296,7 @@ export class WhatsAppService {
 
     try {
       await this.setupPresenceObserver().catch(() => {});
+      await this.setupUnreadSyncObserver().catch(() => {});
       const chats = await this.getRecentChats();
       if (chats.length > 0) {
         this.hasEmittedInitialChats = true;
@@ -8194,6 +8308,568 @@ export class WhatsAppService {
     } catch (err) {
       console.error('[WhatsAppService] Error during refresh:', err);
       return [];
+    }
+  }
+
+  /**
+   * Aguarda a entrega de mensagens offline e a aplicação de confirmações de leitura (read-self / AppStateSync)
+   * vindas de outros dispositivos (ex: celular) antes de emitir a primeira lista de conversas.
+   * Evita que o app abra bolhas com contadores inflados/desatualizados de mensagens já lidas no celular.
+   */
+  private async waitForInitialReadSyncToSettle(gen: number): Promise<void> {
+    const startTime = Date.now();
+    const MAX_TOTAL_WAIT_MS = 18000;
+    const MAX_OFFLINE_WAIT_MS = 14000;
+    const MAX_POST_OFFLINE_WAIT_MS = 6000;
+    const POLL_INTERVAL_MS = 400;
+
+    let lastSignature: string | null = null;
+    let stableChecks = 0;
+    let postOfflineStartedAt: number | null = null;
+
+    while (Date.now() - startTime < MAX_TOTAL_WAIT_MS) {
+      if (gen !== this.initGeneration) return;
+      const page = this.client?.pupPage;
+      if (!page || page.isClosed()) return;
+
+      const probePromise = page
+        .evaluate(() => {
+          const w = window as any;
+          const safeReq = (name: string) => {
+            try {
+              return typeof w.require === 'function' ? w.require(name) : null;
+            } catch {
+              return null;
+            }
+          };
+
+          const serializeId = (val: any): string => {
+            if (!val) return '';
+            if (typeof val === 'string') return val;
+            if (typeof val._serialized === 'string' && val._serialized) return val._serialized;
+            if (typeof val.toString === 'function') {
+              const s = val.toString();
+              if (s && s !== '[object Object]') return s;
+            }
+            return '';
+          };
+
+          const getProp = (obj: any, key: string): any => {
+            if (!obj) return undefined;
+            if (typeof obj.get === 'function') {
+              try {
+                const v = obj.get(key);
+                if (v !== undefined) return v;
+              } catch {}
+            }
+            if (obj[key] !== undefined) return obj[key];
+            if (obj.__x && obj.__x[key] !== undefined) return obj.__x[key];
+            if (obj[`__x_${key}`] !== undefined) return obj[`__x_${key}`];
+            return undefined;
+          };
+
+          let offlineProgress: number | null = null;
+          let isResumeComplete: boolean | null = null;
+          let isOfflineComplete: boolean | null = null;
+          let isResumeInProgress: boolean | null = null;
+
+          try {
+            const handler =
+              safeReq('WAWebOfflineHandler')?.OfflineMessageHandler ||
+              w.AuthStore?.OfflineMessageHandler;
+            if (handler) {
+              if (typeof handler.getOfflineDeliveryProgress === 'function') {
+                const p = Number(handler.getOfflineDeliveryProgress());
+                if (!Number.isNaN(p) && p >= 0 && p <= 100) {
+                  offlineProgress = Math.round(p);
+                }
+              }
+              if (typeof handler.isResumeFromRestartComplete === 'function') {
+                isResumeComplete = Boolean(handler.isResumeFromRestartComplete());
+              }
+              if (typeof handler.isOfflineDeliveryComplete === 'function') {
+                isOfflineComplete = Boolean(handler.isOfflineDeliveryComplete());
+              }
+              if (typeof handler.isResumeOnSocketDisconnectInProgress === 'function') {
+                isResumeInProgress = Boolean(handler.isResumeOnSocketDisconnectInProgress());
+              }
+            }
+          } catch {}
+
+          let chatsCount = 0;
+          const unreadTokens: string[] = [];
+
+          try {
+            const ChatCol = safeReq('WAWebCollections')?.Chat;
+            const models: any[] = ChatCol?.getModelsArray?.() || [];
+            for (const c of models) {
+              if (!c || c.archive) continue;
+              const cid = serializeId(c.id);
+              if (!cid || cid === 'status@broadcast' || cid.endsWith('@newsletter')) continue;
+              chatsCount++;
+
+              const rawUnreadVal = Number(getProp(c, 'unreadCount') ?? c.unreadCount ?? 0);
+              const rawUnread = Number.isFinite(rawUnreadVal) ? rawUnreadVal : 0;
+              if (rawUnread !== 0) {
+                unreadTokens.push(`${cid}:${rawUnread}`);
+              }
+            }
+          } catch {}
+
+          unreadTokens.sort();
+
+          return {
+            offlineProgress,
+            isResumeComplete,
+            isOfflineComplete,
+            isResumeInProgress,
+            chatsCount,
+            unreadChatsCount: unreadTokens.length,
+            unreadSignature: unreadTokens.join('|'),
+          };
+        })
+        .catch(() => null);
+
+      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000));
+      const snap = await Promise.race([probePromise, timeoutPromise]);
+
+      if (gen !== this.initGeneration) return;
+      if (!snap) {
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+        continue;
+      }
+
+      const now = Date.now();
+      const elapsed = now - startTime;
+      const offlineInProgress =
+        (snap.offlineProgress !== null && snap.offlineProgress < 100) ||
+        snap.isResumeComplete === false ||
+        snap.isOfflineComplete === false ||
+        snap.isResumeInProgress === true;
+
+      if (offlineInProgress && elapsed < MAX_OFFLINE_WAIT_MS) {
+        stableChecks = 0;
+        lastSignature = null;
+        postOfflineStartedAt = null;
+        const pctLabel = snap.offlineProgress !== null ? ` (${snap.offlineProgress}%)` : '';
+        this.updateConnectionDetails({
+          stage: 'syncing_messages',
+          title: 'Validando mensagens lidas...',
+          detail: `Sincronizando mensagens e confirmações de leitura de outros dispositivos${pctLabel}`,
+          isConnected: true,
+          hasSavedSession: true,
+          canRetry: true,
+          needsQrCode: false,
+          progressPercent: snap.offlineProgress,
+          chatsLoadedCount: snap.chatsCount,
+          waWebState: 'CONNECTED',
+          reason: null,
+        });
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+        continue;
+      }
+
+      if (postOfflineStartedAt === null) {
+        postOfflineStartedAt = now;
+      }
+
+      if (snap.chatsCount > 0) {
+        if (lastSignature !== null && snap.unreadSignature === lastSignature) {
+          stableChecks++;
+        } else {
+          lastSignature = snap.unreadSignature;
+          stableChecks = 1;
+        }
+
+        // Se há conversas marcadas como não lidas, exige ~1.6s (4 checagens) sem alterações
+        // para garantir que recibos read-self / syncd do celular tenham sido aplicados.
+        const requiredStableChecks = snap.unreadChatsCount === 0 ? 3 : 4;
+        if (stableChecks >= requiredStableChecks) {
+          return;
+        }
+      }
+
+      if (now - postOfflineStartedAt >= MAX_POST_OFFLINE_WAIT_MS) {
+        return;
+      }
+
+      await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+    }
+  }
+
+  /**
+   * Consulta ultrarrápida do estado real de não lidas de uma conversa específica no WhatsApp Web,
+   * incluindo validação cruzada contra mensagens enviadas (fromMe).
+   */
+  private async getLiveChatUnreadState(
+    chatId: string
+  ): Promise<{ unreadCount: number; isMarkedUnread: boolean } | null> {
+    if (!this.client?.pupPage || this.client.pupPage.isClosed()) return null;
+    try {
+      return await this.client.pupPage.evaluate((targetChatId: string) => {
+        const w = window as any;
+        const ChatCol = w.require?.('WAWebCollections')?.Chat;
+        if (!ChatCol) return null;
+
+        const serializeId = (val: any): string => {
+          if (!val) return '';
+          if (typeof val === 'string') return val;
+          if (typeof val._serialized === 'string' && val._serialized) return val._serialized;
+          if (typeof val.toString === 'function') {
+            const s = val.toString();
+            if (s && s !== '[object Object]') return s;
+          }
+          return '';
+        };
+
+        const getProp = (obj: any, key: string): any => {
+          if (!obj) return undefined;
+          if (typeof obj.get === 'function') {
+            try {
+              const v = obj.get(key);
+              if (v !== undefined) return v;
+            } catch {}
+          }
+          if (obj[key] !== undefined) return obj[key];
+          if (obj.__x && obj.__x[key] !== undefined) return obj.__x[key];
+          if (obj[`__x_${key}`] !== undefined) return obj[`__x_${key}`];
+          return undefined;
+        };
+
+        const c =
+          ChatCol.get(targetChatId) ||
+          ChatCol.getModelsArray?.().find((item: any) => serializeId(item?.id) === targetChatId);
+        if (!c) return null;
+
+        const rawUnreadVal = Number(getProp(c, 'unreadCount') ?? c.unreadCount ?? 0);
+        const rawUnread = Number.isFinite(rawUnreadVal) ? rawUnreadVal : 0;
+        const isMarkedUnread = rawUnread < 0;
+        let validatedUnread = isMarkedUnread ? -1 : (rawUnread > 0 ? rawUnread : 0);
+
+        if (!isMarkedUnread && validatedUnread > 0) {
+          const msgs: any[] = (c.msgs?.getModelsArray?.() || []).filter(
+            (m: any) =>
+              !m.isNotification &&
+              m.type !== 'e2e_notification' &&
+              m.type !== 'gp2' &&
+              m.type !== 'notification_template' &&
+              m.type !== 'poll_update' &&
+              m.type !== 'reaction'
+          );
+          let lastFromMeIdx = -1;
+          for (let mi = msgs.length - 1; mi >= 0; mi--) {
+            if (msgs[mi]?.id?.fromMe) {
+              lastFromMeIdx = mi;
+              break;
+            }
+          }
+          if (lastFromMeIdx !== -1) {
+            let incomingAfterMyLastMsg = 0;
+            for (let mi = lastFromMeIdx + 1; mi < msgs.length; mi++) {
+              if (!msgs[mi]?.id?.fromMe) incomingAfterMyLastMsg++;
+            }
+            if (incomingAfterMyLastMsg < validatedUnread) {
+              validatedUnread = incomingAfterMyLastMsg;
+            }
+          }
+        }
+
+        return {
+          unreadCount: validatedUnread,
+          isMarkedUnread,
+        };
+      }, chatId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Observa em tempo real mudanças de unreadCount / markedUnread na coleção de chats do WhatsApp Web
+   * (por exemplo, quando o usuário lê uma conversa no celular) e também detecta retomadas de
+   * entrega offline (após suspensão do PC ou reconexão de rede).
+   */
+  public async setupUnreadSyncObserver(): Promise<void> {
+    if (!this.client?.pupPage || this.client.pupPage.isClosed()) return;
+
+    try {
+      await this.client.pupPage.exposeFunction(
+        'onWaChatUnreadUpdate',
+        (
+          updates: Array<{
+            chatId: string;
+            unreadCount: number;
+            isMarkedUnread: boolean;
+            hasMention?: boolean;
+          }>
+        ) => {
+          if (
+            !this.hasEmittedInitialChats ||
+            this.isStabilizingInitialSync ||
+            this.status !== 'ready' ||
+            !Array.isArray(updates) ||
+            updates.length === 0
+          ) {
+            return;
+          }
+
+          this.emitToRenderer('wa:unread-sync', updates);
+
+          // Se alguma conversa ficou com não lidas (ou marcada como não lida em outro dispositivo),
+          // agenda uma atualização leve da lista para garantir preview/avatar/bolha completos.
+          const hasAnyUnread = updates.some((u) => u.unreadCount > 0 || u.isMarkedUnread);
+          if (hasAnyUnread) {
+            const gen = this.initGeneration;
+            if (this.unreadRefreshTimer) clearTimeout(this.unreadRefreshTimer);
+            this.unreadRefreshTimer = setTimeout(async () => {
+              this.unreadRefreshTimer = null;
+              if (gen !== this.initGeneration || this.status !== 'ready' || this.isOfflineDeliveryActive) {
+                return;
+              }
+              const freshChats = await this.getRecentChats();
+              if (freshChats.length > 0 && gen === this.initGeneration) {
+                this.emitToRenderer('wa:chats-loaded', freshChats);
+              }
+            }, 500);
+          }
+        }
+      );
+    } catch {
+      // Function already exposed on page
+    }
+
+    try {
+      await this.client.pupPage.exposeFunction(
+        'onWaOfflineDeliveryProgress',
+        (info: { progress: number | null; inProgress: boolean }) => {
+          if (!this.hasEmittedInitialChats || this.isStabilizingInitialSync || this.status !== 'ready') {
+            return;
+          }
+
+          const gen = this.initGeneration;
+          if (info?.inProgress) {
+            this.isOfflineDeliveryActive = true;
+            if (this.offlineSettleTimer) clearTimeout(this.offlineSettleTimer);
+            // Failsafe: nunca deixa isOfflineDeliveryActive travado indefinidamente
+            this.offlineSettleTimer = setTimeout(async () => {
+              this.offlineSettleTimer = null;
+              this.isOfflineDeliveryActive = false;
+              if (gen === this.initGeneration && this.status === 'ready') {
+                const freshChats = await this.getRecentChats();
+                if (freshChats.length > 0 && gen === this.initGeneration) {
+                  this.emitToRenderer('wa:chats-loaded', freshChats);
+                }
+              }
+            }, 8000);
+          } else if (this.isOfflineDeliveryActive) {
+            if (this.offlineSettleTimer) clearTimeout(this.offlineSettleTimer);
+            // Aguarda 1.8s após término da fila offline para os recibos de leitura do celular estabilizarem
+            this.offlineSettleTimer = setTimeout(async () => {
+              this.offlineSettleTimer = null;
+              this.isOfflineDeliveryActive = false;
+              if (gen === this.initGeneration && this.status === 'ready') {
+                const freshChats = await this.getRecentChats();
+                if (freshChats.length > 0 && gen === this.initGeneration) {
+                  this.emitToRenderer('wa:chats-loaded', freshChats);
+                }
+              }
+            }, 1800);
+          }
+        }
+      );
+    } catch {
+      // Function already exposed on page
+    }
+
+    try {
+      await this.client.pupPage.evaluate(() => {
+        const w = window as any;
+        if (typeof w.__waUnreadObserverCleanup === 'function') {
+          try {
+            w.__waUnreadObserverCleanup();
+          } catch {}
+        }
+
+        const safeReq = (name: string) => {
+          try {
+            return typeof w.require === 'function' ? w.require(name) : null;
+          } catch {
+            return null;
+          }
+        };
+
+        const ChatCol = safeReq('WAWebCollections')?.Chat;
+        const Cmd = safeReq('WAWebCmd')?.Cmd;
+        const Socket = safeReq('WAWebSocketModel')?.Socket;
+        if (!ChatCol) return;
+
+        const serializeId = (val: any): string => {
+          if (!val) return '';
+          if (typeof val === 'string') return val;
+          if (typeof val._serialized === 'string' && val._serialized) return val._serialized;
+          if (typeof val.toString === 'function') {
+            const s = val.toString();
+            if (s && s !== '[object Object]') return s;
+          }
+          return '';
+        };
+
+        const getProp = (obj: any, key: string): any => {
+          if (!obj) return undefined;
+          if (typeof obj.get === 'function') {
+            try {
+              const v = obj.get(key);
+              if (v !== undefined) return v;
+            } catch {}
+          }
+          if (obj[key] !== undefined) return obj[key];
+          if (obj.__x && obj.__x[key] !== undefined) return obj.__x[key];
+          if (obj[`__x_${key}`] !== undefined) return obj[`__x_${key}`];
+          return undefined;
+        };
+
+        const pendingUpdates = new Map<
+          string,
+          { chatId: string; unreadCount: number; isMarkedUnread: boolean; hasMention: boolean }
+        >();
+        let flushTimer: any = null;
+
+        const flushUpdates = () => {
+          flushTimer = null;
+          if (pendingUpdates.size === 0) return;
+          const batch = Array.from(pendingUpdates.values());
+          pendingUpdates.clear();
+          try {
+            if (typeof w.onWaChatUnreadUpdate === 'function') {
+              w.onWaChatUnreadUpdate(batch);
+            }
+          } catch {}
+        };
+
+        const onChatUnreadChange = (chat: any) => {
+          try {
+            if (!chat || chat.archive) return;
+            const chatId = serializeId(chat.id);
+            if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@newsletter')) return;
+
+            const rawUnreadVal = Number(getProp(chat, 'unreadCount') ?? chat.unreadCount ?? 0);
+            const rawUnread = Number.isFinite(rawUnreadVal) ? rawUnreadVal : 0;
+            if (rawUnread === 0 && chat.markedAsUnread) {
+              try {
+                chat.markedAsUnread = false;
+              } catch {}
+            }
+
+            const isMarkedUnread = rawUnread < 0;
+            let validatedUnread = isMarkedUnread ? -1 : (rawUnread > 0 ? rawUnread : 0);
+
+            if (!isMarkedUnread && validatedUnread > 0) {
+              const msgs: any[] = (chat.msgs?.getModelsArray?.() || []).filter(
+                (m: any) =>
+                  !m.isNotification &&
+                  m.type !== 'e2e_notification' &&
+                  m.type !== 'gp2' &&
+                  m.type !== 'notification_template' &&
+                  m.type !== 'poll_update' &&
+                  m.type !== 'reaction'
+              );
+              let lastFromMeIdx = -1;
+              for (let mi = msgs.length - 1; mi >= 0; mi--) {
+                if (msgs[mi]?.id?.fromMe) {
+                  lastFromMeIdx = mi;
+                  break;
+                }
+              }
+              if (lastFromMeIdx !== -1) {
+                let incomingAfterMyLastMsg = 0;
+                for (let mi = lastFromMeIdx + 1; mi < msgs.length; mi++) {
+                  if (!msgs[mi]?.id?.fromMe) incomingAfterMyLastMsg++;
+                }
+                if (incomingAfterMyLastMsg < validatedUnread) {
+                  validatedUnread = incomingAfterMyLastMsg;
+                }
+              }
+            }
+
+            const isGroup = Boolean(
+              chat.groupMetadata || chat.id?.server === 'g.us' || chatId.endsWith('@g.us')
+            );
+            const hasMention = Boolean(
+              isGroup &&
+                validatedUnread > 0 &&
+                (chat.hasUnreadMention || Number(chat.unreadMentionCount || 0) > 0)
+            );
+
+            pendingUpdates.set(chatId, {
+              chatId,
+              unreadCount: validatedUnread,
+              isMarkedUnread,
+              hasMention,
+            });
+
+            if (flushTimer) clearTimeout(flushTimer);
+            flushTimer = setTimeout(flushUpdates, 250);
+          } catch {}
+        };
+
+        const reportOfflineState = () => {
+          try {
+            const handler =
+              safeReq('WAWebOfflineHandler')?.OfflineMessageHandler ||
+              w.AuthStore?.OfflineMessageHandler;
+            let progress: number | null = null;
+            let inProgress = false;
+            if (handler) {
+              if (typeof handler.getOfflineDeliveryProgress === 'function') {
+                const p = Number(handler.getOfflineDeliveryProgress());
+                if (!Number.isNaN(p) && p >= 0 && p <= 100) {
+                  progress = Math.round(p);
+                  if (progress < 100) inProgress = true;
+                }
+              }
+              if (
+                typeof handler.isResumeOnSocketDisconnectInProgress === 'function' &&
+                handler.isResumeOnSocketDisconnectInProgress()
+              ) {
+                inProgress = true;
+              }
+              if (
+                typeof handler.isOfflineDeliveryComplete === 'function' &&
+                handler.isOfflineDeliveryComplete() === false
+              ) {
+                inProgress = true;
+              }
+            }
+            if (typeof w.onWaOfflineDeliveryProgress === 'function') {
+              w.onWaOfflineDeliveryProgress({ progress, inProgress });
+            }
+          } catch {}
+        };
+
+        ChatCol.on('change:unreadCount', onChatUnreadChange);
+        ChatCol.on('change:markedUnread', onChatUnreadChange);
+        if (Cmd?.on) {
+          Cmd.on('offline_progress_update_from_bridge', reportOfflineState);
+        }
+        if (Socket?.on) {
+          Socket.on('change:state', reportOfflineState);
+        }
+
+        w.__waUnreadObserverCleanup = () => {
+          try {
+            if (flushTimer) {
+              clearTimeout(flushTimer);
+              flushTimer = null;
+            }
+            ChatCol.off?.('change:unreadCount', onChatUnreadChange);
+            ChatCol.off?.('change:markedUnread', onChatUnreadChange);
+            Cmd?.off?.('offline_progress_update_from_bridge', reportOfflineState);
+            Socket?.off?.('change:state', reportOfflineState);
+          } catch {}
+        };
+      });
+    } catch (err) {
+      console.error('[WhatsAppService] Failed to setup unread sync observer:', err);
     }
   }
 

@@ -6,6 +6,7 @@ import {
   ChatBubbleSize,
   ChatListSize,
   ChatSummary,
+  ChatUnreadSyncItem,
   ConnectionMode,
   DownloadedFilePrompt,
   FormattedMessage,
@@ -252,6 +253,19 @@ function saveChatSizes(sizes: Record<string, ChatBubbleSize>): void {
 
 const newlyActiveChatIdsThisSession = new Set<string>();
 const dismissedChatIdsThisSession = new Set<string>();
+const userOpenedChatIdsThisSession = new Set<string>();
+const locallyMarkedUnreadAt = new Map<string, number>();
+const LOCAL_MARK_UNREAD_GRACE_MS = 5000;
+
+function isWithinLocalMarkedUnreadGrace(chatId: string): boolean {
+  const ts = locallyMarkedUnreadAt.get(chatId);
+  if (!ts) return false;
+  if (Date.now() - ts <= LOCAL_MARK_UNREAD_GRACE_MS) {
+    return true;
+  }
+  locallyMarkedUnreadAt.delete(chatId);
+  return false;
+}
 let dockAnimTimers: ReturnType<typeof setTimeout>[] = [];
 function clearDockAnimTimers() {
   while (dockAnimTimers.length > 0) {
@@ -382,6 +396,7 @@ interface BubbleStoreState {
   setDownloadedFilePrompt: (chatId: string, filePath: string, fileName?: string) => void;
   clearDownloadedFilePrompt: (chatId: string) => void;
   applyRealWhatsAppChats: (chats: ChatSummary[]) => void;
+  applyUnreadSyncUpdates: (updates: ChatUnreadSyncItem[]) => void;
   setMessagesForChat: (chatId: string, messages: FormattedMessage[]) => void;
   fetchGroupParticipants: (
     chatId: string,
@@ -910,6 +925,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
             isGroup: c.isGroup,
             hasMention: Boolean(c.hasMention),
             lastActivity: now - (unreadUnpinnedChats.length - idx) * 1000,
+            autoOpenedForUnread: true,
           }));
       }
 
@@ -930,30 +946,80 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       return;
     }
 
-    const { maxBubbles, pinnedChatIds: currentPinnedIds, startupChatFilter } = get();
+    const { maxBubbles, pinnedChatIds: currentPinnedIds, startupChatFilter, unreadBannerByChat } = get();
     const isAnyChatOpen = activePopover === 'chat-window' && Boolean(activeChatId);
+    const activeAudioChatId = useAudioPlaybackStore.getState().activeAudio?.chatId;
 
     // Sincronizações subsequentes em segundo plano: atualiza lista e mantém bolhas sincronizadas
     const chatMap = new Map(realChats.map((c) => [c.id, c]));
     const metaMap = loadPinnedChatMeta();
     let metaChanged = false;
+    let nextUnreadBannerByChat = unreadBannerByChat;
+    let bannersChanged = false;
 
-    let updatedBubbles = activeBubbles.map((b) => {
+    let updatedBubbles: BubbleItem[] = [];
+    for (const b of activeBubbles) {
       const fresh = chatMap.get(b.chatId);
-      if (!fresh) return b;
+      if (!fresh) {
+        updatedBubbles.push(b);
+        continue;
+      }
+
       const isCurrentlyOpen = isAnyChatOpen && activeChatId === b.chatId;
+      const isPinned = Boolean(b.isPinned || currentPinnedIds.includes(b.chatId));
+      const freshMarkedUnread = Boolean(fresh.isMarkedUnread || fresh.unreadCount === -1);
+
+      if (freshMarkedUnread) {
+        locallyMarkedUnreadAt.delete(b.chatId);
+      }
+
+      const keepLocalMarkedUnread =
+        !isCurrentlyOpen &&
+        !freshMarkedUnread &&
+        fresh.unreadCount === 0 &&
+        isWithinLocalMarkedUnreadGrace(b.chatId);
+
       const isMarkedUnread = isCurrentlyOpen
         ? false
-        : Boolean(fresh.isMarkedUnread || fresh.unreadCount === -1 || (b.isMarkedUnread && fresh.unreadCount === 0));
-      const unreadCount = isCurrentlyOpen ? 0 : fresh.unreadCount;
-      const hasMention = isCurrentlyOpen || unreadCount === 0
-        ? false
-        : Boolean(fresh.hasMention);
+        : Boolean(freshMarkedUnread || keepLocalMarkedUnread);
+      const unreadCount = isCurrentlyOpen
+        ? 0
+        : isMarkedUnread
+        ? -1
+        : Math.max(0, fresh.unreadCount || 0);
+      const hasMention =
+        isCurrentlyOpen || unreadCount <= 0
+          ? false
+          : Boolean(fresh.hasMention);
+
+      // Se a conversa foi lida em outro dispositivo (celular/Web) e o banner antigo ainda estava guardado, limpa o banner
+      const isNowRead = unreadCount === 0 && !isMarkedUnread;
+      if (isNowRead && !isCurrentlyOpen && nextUnreadBannerByChat[b.chatId]) {
+        if (!bannersChanged) {
+          nextUnreadBannerByChat = { ...nextUnreadBannerByChat };
+          bannersChanged = true;
+        }
+        delete nextUnreadBannerByChat[b.chatId];
+      }
+
+      // Se esta bolha foi aberta automaticamente apenas por mensagens não lidas (não fixada,
+      // não aberta/clicada pelo usuário nesta sessão, não está em foco e sem áudio tocando)
+      // e a conversa já foi lida em outro dispositivo, remove a bolha automaticamente para não poluir a tela.
+      if (
+        isNowRead &&
+        !isPinned &&
+        !isCurrentlyOpen &&
+        b.autoOpenedForUnread &&
+        !userOpenedChatIdsThisSession.has(b.chatId) &&
+        activeAudioChatId !== b.chatId
+      ) {
+        continue;
+      }
 
       const resolvedBubbleName = chooseBestContactName(fresh.name, b.name, metaMap[b.chatId]?.name);
 
       // Mantém metadata atualizado para conversas fixadas
-      if (b.isPinned || currentPinnedIds.includes(b.chatId)) {
+      if (isPinned) {
         if (
           metaMap[b.chatId] &&
           (metaMap[b.chatId].name !== resolvedBubbleName || metaMap[b.chatId].avatar !== fresh.avatar)
@@ -964,17 +1030,17 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
         }
       }
 
-      return {
+      updatedBubbles.push({
         ...b,
         name: resolvedBubbleName,
         avatar: fresh.avatar,
         unreadCount,
         isMarkedUnread,
-        isPinned: b.isPinned ?? currentPinnedIds.includes(b.chatId),
+        isPinned,
         isGroup: fresh.isGroup ?? b.isGroup,
         hasMention,
-      };
-    });
+      });
+    }
 
     if (metaChanged) {
       savePinnedChatMeta(metaMap);
@@ -1021,16 +1087,18 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
           isWithin48h &&
           !updatedBubbles.some((b) => b.chatId === c.id)
         ) {
+          const isPinnedChat = currentPinnedIds.includes(c.id);
           const newB: BubbleItem = {
             chatId: c.id,
             name: c.name,
             avatar: c.avatar,
             unreadCount: c.unreadCount,
             isMarkedUnread: Boolean(c.isMarkedUnread || c.unreadCount === -1),
-            isPinned: currentPinnedIds.includes(c.id),
+            isPinned: isPinnedChat,
             isGroup: c.isGroup,
             hasMention: Boolean(c.hasMention),
             lastActivity: Date.now(),
+            autoOpenedForUnread: !isPinnedChat && !userOpenedChatIdsThisSession.has(c.id),
           };
           if (isAnyChatOpen) {
             // Insere na última esquerda para não movimentar as bolhas existentes
@@ -1075,6 +1143,9 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
         window.electronAPI?.markAsRead(c.id);
         return { ...c, unreadCount: 0, isMarkedUnread: false, hasMention: false };
       }
+      if (!c.isMarkedUnread && c.unreadCount === 0 && isWithinLocalMarkedUnreadGrace(c.id)) {
+        return { ...c, unreadCount: -1, isMarkedUnread: true, hasMention: false };
+      }
       return c;
     });
 
@@ -1082,6 +1153,157 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       mode: 'whatsapp',
       chats: normalizedChats,
       activeBubbles: finalBubbles,
+      ...(bannersChanged ? { unreadBannerByChat: nextUnreadBannerByChat } : {}),
+    });
+  },
+
+  applyUnreadSyncUpdates: (updates) => {
+    if (!updates || updates.length === 0) return;
+
+    const {
+      activeBubbles,
+      chats,
+      activePopover,
+      activeChatId,
+      pinnedChatIds,
+      maxBubbles,
+      unreadBannerByChat,
+    } = get();
+
+    const updateMap = new Map(updates.map((u) => [u.chatId, u]));
+    const isAnyChatOpen = activePopover === 'chat-window' && Boolean(activeChatId);
+    const activeAudioChatId = useAudioPlaybackStore.getState().activeAudio?.chatId;
+
+    let nextUnreadBannerByChat = unreadBannerByChat;
+    let bannersChanged = false;
+    let bubblesChanged = false;
+
+    const nextBubbles: BubbleItem[] = [];
+    for (const b of activeBubbles) {
+      const upd = updateMap.get(b.chatId);
+      if (!upd) {
+        nextBubbles.push(b);
+        continue;
+      }
+
+      const isCurrentlyOpen = isAnyChatOpen && activeChatId === b.chatId;
+      const isPinned = Boolean(b.isPinned || pinnedChatIds.includes(b.chatId));
+      const freshMarkedUnread = Boolean(upd.isMarkedUnread || upd.unreadCount === -1);
+
+      if (freshMarkedUnread) {
+        locallyMarkedUnreadAt.delete(b.chatId);
+      }
+
+      const keepLocalMarkedUnread =
+        !isCurrentlyOpen &&
+        !freshMarkedUnread &&
+        upd.unreadCount === 0 &&
+        isWithinLocalMarkedUnreadGrace(b.chatId);
+
+      const isMarkedUnread = isCurrentlyOpen
+        ? false
+        : Boolean(freshMarkedUnread || keepLocalMarkedUnread);
+      const unreadCount = isCurrentlyOpen
+        ? 0
+        : isMarkedUnread
+        ? -1
+        : Math.max(0, upd.unreadCount || 0);
+      const hasMention =
+        isCurrentlyOpen || unreadCount <= 0
+          ? false
+          : Boolean(upd.hasMention ?? b.hasMention);
+
+      const isNowRead = unreadCount === 0 && !isMarkedUnread;
+      if (isNowRead && !isCurrentlyOpen && nextUnreadBannerByChat[b.chatId]) {
+        if (!bannersChanged) {
+          nextUnreadBannerByChat = { ...nextUnreadBannerByChat };
+          bannersChanged = true;
+        }
+        delete nextUnreadBannerByChat[b.chatId];
+      }
+
+      if (
+        isNowRead &&
+        !isPinned &&
+        !isCurrentlyOpen &&
+        b.autoOpenedForUnread &&
+        !userOpenedChatIdsThisSession.has(b.chatId) &&
+        activeAudioChatId !== b.chatId
+      ) {
+        bubblesChanged = true;
+        continue;
+      }
+
+      if (
+        b.unreadCount !== unreadCount ||
+        Boolean(b.isMarkedUnread) !== isMarkedUnread ||
+        Boolean(b.hasMention) !== hasMention
+      ) {
+        bubblesChanged = true;
+        nextBubbles.push({
+          ...b,
+          unreadCount,
+          isMarkedUnread,
+          hasMention,
+        });
+      } else {
+        nextBubbles.push(b);
+      }
+    }
+
+    let chatsChanged = false;
+    const nextChats = chats.map((c) => {
+      const upd = updateMap.get(c.id);
+      if (!upd) return c;
+
+      const isCurrentlyOpen = isAnyChatOpen && activeChatId === c.id;
+      const freshMarkedUnread = Boolean(upd.isMarkedUnread || upd.unreadCount === -1);
+      const keepLocalMarkedUnread =
+        !isCurrentlyOpen &&
+        !freshMarkedUnread &&
+        upd.unreadCount === 0 &&
+        isWithinLocalMarkedUnreadGrace(c.id);
+
+      const isMarkedUnread = isCurrentlyOpen
+        ? false
+        : Boolean(freshMarkedUnread || keepLocalMarkedUnread);
+      const unreadCount = isCurrentlyOpen
+        ? 0
+        : isMarkedUnread
+        ? -1
+        : Math.max(0, upd.unreadCount || 0);
+      const hasMention =
+        isCurrentlyOpen || unreadCount <= 0
+          ? false
+          : Boolean(upd.hasMention ?? c.hasMention);
+
+      if (
+        c.unreadCount !== unreadCount ||
+        Boolean(c.isMarkedUnread) !== isMarkedUnread ||
+        Boolean(c.hasMention) !== hasMention
+      ) {
+        chatsChanged = true;
+        return {
+          ...c,
+          unreadCount,
+          isMarkedUnread,
+          hasMention,
+        };
+      }
+      return c;
+    });
+
+    if (!bubblesChanged && !chatsChanged && !bannersChanged) return;
+
+    const finalBubbles =
+      bubblesChanged && !isAnyChatOpen
+        ? organizeBubbles(nextBubbles, maxBubbles, pinnedChatIds)
+        : nextBubbles;
+
+    set({
+      ...(bubblesChanged ? { activeBubbles: finalBubbles } : {}),
+      ...(chatsChanged ? { chats: nextChats } : {}),
+      ...(bannersChanged ? { unreadBannerByChat: nextUnreadBannerByChat } : {}),
     });
   },
 
@@ -1706,6 +1928,8 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
   logoutWhatsApp: async () => {
     newlyActiveChatIdsThisSession.clear();
     dismissedChatIdsThisSession.clear();
+    userOpenedChatIdsThisSession.clear();
+    locallyMarkedUnreadAt.clear();
     savePinnedChatIds([]);
     savePinnedChatMeta({});
     saveUnpinnedChatIds([]);
@@ -1771,6 +1995,10 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
   },
 
   requestNewQrSession: async () => {
+    newlyActiveChatIdsThisSession.clear();
+    dismissedChatIdsThisSession.clear();
+    userOpenedChatIdsThisSession.clear();
+    locallyMarkedUnreadAt.clear();
     const now = Date.now();
     set({
       isReconnectingSession: true,
@@ -2065,6 +2293,8 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
   selectChatFromList: (chatId) => {
     dismissedChatIdsThisSession.delete(chatId);
     newlyActiveChatIdsThisSession.add(chatId);
+    userOpenedChatIdsThisSession.add(chatId);
+    locallyMarkedUnreadAt.delete(chatId);
 
     const { chats, activeBubbles, messagesByChat, unreadBannerByChat } = get();
     const targetChat = chats.find((c) => c.id === chatId);
@@ -2120,7 +2350,15 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       );
     } else {
       updatedBubbles = activeBubbles.map((b) =>
-        b.chatId === chatId ? { ...b, unreadCount: 0, isMarkedUnread: false, hasMention: false } : b
+        b.chatId === chatId
+          ? {
+              ...b,
+              unreadCount: 0,
+              isMarkedUnread: false,
+              hasMention: false,
+              autoOpenedForUnread: false,
+            }
+          : b
       );
     }
 
@@ -2265,8 +2503,19 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
           }
         : undefined;
 
+    userOpenedChatIdsThisSession.add(chatId);
+    locallyMarkedUnreadAt.delete(chatId);
+
     const updatedBubbles = baseBubbles.map((b) =>
-      b.chatId === chatId ? { ...b, unreadCount: 0, isMarkedUnread: false, hasMention: false } : b
+      b.chatId === chatId
+        ? {
+            ...b,
+            unreadCount: 0,
+            isMarkedUnread: false,
+            hasMention: false,
+            autoOpenedForUnread: false,
+          }
+        : b
     );
     const updatedChats = chats.map((c) =>
       c.id === chatId ? { ...c, unreadCount: 0, isMarkedUnread: false, hasMention: false } : c
@@ -2328,6 +2577,8 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
     }
     dismissedChatIdsThisSession.add(chatId);
     newlyActiveChatIdsThisSession.delete(chatId);
+    userOpenedChatIdsThisSession.delete(chatId);
+    locallyMarkedUnreadAt.delete(chatId);
     const updatedBubbles = activeBubbles.filter((b) => b.chatId !== chatId);
     const isClosingActiveChat =
       activePopover === 'chat-window' && activeChatId === chatId;
@@ -2386,7 +2637,9 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
     }
 
     const updated = activeBubbles.map((b) =>
-      b.chatId === chatId ? { ...b, isPinned: nextPinned } : b
+      b.chatId === chatId
+        ? { ...b, isPinned: nextPinned, ...(nextPinned ? { autoOpenedForUnread: false } : {}) }
+        : b
     );
     const isAnyChatOpen = activePopover === 'chat-window' && Boolean(activeChatId);
     const reordered = isAnyChatOpen
@@ -2412,12 +2665,20 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
 
   // Marcar conversa como não lida (sincroniza com celular/WhatsApp e define indicador na bolha)
   markChatAsUnread: async (chatId: string) => {
+    locallyMarkedUnreadAt.set(chatId, Date.now());
+    userOpenedChatIdsThisSession.add(chatId);
     const { activeBubbles, chats, activePopover, activeChatId } = get();
     const isThisChatCurrentlyOpen = activePopover === 'chat-window' && activeChatId === chatId;
 
     const updatedBubbles = activeBubbles.map((b) =>
       b.chatId === chatId
-        ? { ...b, unreadCount: -1, isMarkedUnread: true, hasMention: false }
+        ? {
+            ...b,
+            unreadCount: -1,
+            isMarkedUnread: true,
+            hasMention: false,
+            autoOpenedForUnread: false,
+          }
         : b
     );
     const updatedChats = chats.map((c) =>
@@ -2450,6 +2711,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
 
   // Marcar conversa como lida
   markChatAsRead: async (chatId: string) => {
+    locallyMarkedUnreadAt.delete(chatId);
     const { activeBubbles, chats } = get();
     const updatedBubbles = activeBubbles.map((b) =>
       b.chatId === chatId
@@ -3075,11 +3337,8 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
   },
 
   // 5.5 Fluxo de Recebimento de Nova Mensagem (Gatilho Automático)
-  receiveIncomingMessage: ({ chat, message }) => {
+  receiveIncomingMessage: ({ chat, message, alreadyRead }) => {
     if (chat.isMuted) return;
-
-    dismissedChatIdsThisSession.delete(chat.id);
-    newlyActiveChatIdsThisSession.add(chat.id);
 
     const {
       activeBubbles,
@@ -3100,6 +3359,83 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
 
     const existingMsgs = messagesByChat[chat.id] || [];
     const alreadyExists = existingMsgs.some((m) => m.id === message.id);
+    const updatedMessages = alreadyExists
+      ? existingMsgs
+      : [...existingMsgs, message];
+
+    // Se a mensagem já foi lida em outro dispositivo (celular/WhatsApp Web),
+    // atualiza silenciosamente histórico/preview sem tocar som, sem criar bolha e sem incrementar badge.
+    const isAlreadyReadElsewhere = Boolean(
+      alreadyRead || (!message.fromMe && chat.unreadCount === 0 && !chat.isMarkedUnread)
+    );
+    if (isAlreadyReadElsewhere) {
+      const activeAudioChatId = useAudioPlaybackStore.getState().activeAudio?.chatId;
+      const updatedBubbles = activeBubbles.filter((b) => {
+        if (b.chatId !== chat.id) return true;
+        const isPinnedBubble = Boolean(b.isPinned || pinnedChatIds.includes(b.chatId));
+        if (
+          !isPinnedBubble &&
+          !isThisChatCurrentlyOpen &&
+          b.autoOpenedForUnread &&
+          !userOpenedChatIdsThisSession.has(b.chatId) &&
+          activeAudioChatId !== b.chatId
+        ) {
+          return false;
+        }
+        return true;
+      }).map((b) =>
+        b.chatId === chat.id
+          ? {
+              ...b,
+              name: chat.name,
+              avatar: chat.avatar,
+              unreadCount: 0,
+              isMarkedUnread: false,
+              hasMention: false,
+            }
+          : b
+      );
+
+      const chatExistsInList = chats.some((c) => c.id === chat.id);
+      const updatedChats = chatExistsInList
+        ? chats.map((c) =>
+            c.id === chat.id
+              ? {
+                  ...c,
+                  lastMessage: chat.lastMessage,
+                  unreadCount: 0,
+                  isMarkedUnread: false,
+                  hasMention: false,
+                }
+              : c
+          )
+        : [
+            {
+              ...chat,
+              unreadCount: 0,
+              isMarkedUnread: false,
+              hasMention: false,
+            },
+            ...chats,
+          ];
+
+      set({
+        activeBubbles: updatedBubbles,
+        chats: updatedChats,
+        ...(existingMsgs.length > 0 || isThisChatCurrentlyOpen
+          ? {
+              messagesByChat: {
+                ...messagesByChat,
+                [chat.id]: updatedMessages,
+              },
+            }
+          : {}),
+      });
+      return;
+    }
+
+    dismissedChatIdsThisSession.delete(chat.id);
+    newlyActiveChatIdsThisSession.add(chat.id);
 
     // Toca o efeito sonoro de notificação (respeitando 30s para usuário, 2min para grupo e sem interpolação)
     if (!message.fromMe && !alreadyExists) {
@@ -3108,10 +3444,6 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
         preset: chat.isGroup ? groupSoundPreset : userSoundPreset,
       });
     }
-
-    const updatedMessages = alreadyExists
-      ? existingMsgs
-      : [...existingMsgs, message];
 
     const bubbleIndex = activeBubbles.findIndex((b) => b.chatId === chat.id);
     const bubbleExists = bubbleIndex >= 0;
@@ -3138,6 +3470,8 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
         (typeof message.text === 'string' && (message.text.includes('@Você') || message.text.includes('@você')))
       )
     );
+    const authoritativeUnreadCount =
+      typeof chat.unreadCount === 'number' && chat.unreadCount > 0 ? chat.unreadCount : null;
     let updatedBubbles: BubbleItem[];
 
     if (isAnyChatOpen) {
@@ -3146,11 +3480,12 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       if (bubbleExists) {
         const currentBubble = activeBubbles[bubbleIndex];
         const prevCount = Math.max(0, currentBubble.unreadCount);
+        const nextCount = authoritativeUnreadCount ?? (alreadyExists ? Math.max(1, prevCount) : prevCount + 1);
         const refreshedBubble: BubbleItem = {
           ...currentBubble,
           name: chat.name,
           avatar: chat.avatar,
-          unreadCount: isThisChatCurrentlyOpen ? 0 : prevCount + 1,
+          unreadCount: isThisChatCurrentlyOpen ? 0 : nextCount,
           isMarkedUnread: false,
           isPinned: currentBubble.isPinned ?? isPinned,
           isGroup,
@@ -3169,7 +3504,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
           chatId: chat.id,
           name: chat.name,
           avatar: chat.avatar,
-          unreadCount: isThisChatCurrentlyOpen ? 0 : 1,
+          unreadCount: isThisChatCurrentlyOpen ? 0 : (authoritativeUnreadCount ?? 1),
           isMarkedUnread: false,
           isPinned,
           isGroup,
@@ -3177,6 +3512,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
             ? false
             : Boolean(messageMentionsMe || chat.hasMention),
           lastActivity: now,
+          autoOpenedForUnread: !isPinned && !userOpenedChatIdsThisSession.has(chat.id),
         };
         updatedBubbles = [newBubble, ...activeBubbles];
       }
@@ -3186,11 +3522,12 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       if (bubbleExists) {
         const currentBubble = activeBubbles[bubbleIndex];
         const prevCount = Math.max(0, currentBubble.unreadCount);
+        const nextCount = authoritativeUnreadCount ?? (alreadyExists ? Math.max(1, prevCount) : prevCount + 1);
         const refreshedBubble: BubbleItem = {
           ...currentBubble,
           name: chat.name,
           avatar: chat.avatar,
-          unreadCount: prevCount + 1,
+          unreadCount: nextCount,
           isMarkedUnread: false,
           isPinned: currentBubble.isPinned ?? isPinned,
           isGroup,
@@ -3210,12 +3547,13 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
           chatId: chat.id,
           name: chat.name,
           avatar: chat.avatar,
-          unreadCount: 1,
+          unreadCount: authoritativeUnreadCount ?? 1,
           isMarkedUnread: false,
           isPinned,
           isGroup,
           hasMention: Boolean(messageMentionsMe || chat.hasMention),
           lastActivity: now,
+          autoOpenedForUnread: !isPinned && !userOpenedChatIdsThisSession.has(chat.id),
         };
         updatedBubbles = organizeBubbles(
           [...activeBubbles, newBubble],
@@ -3235,7 +3573,9 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
             ? {
                 ...c,
                 lastMessage: chat.lastMessage,
-                unreadCount: isThisChatCurrentlyOpen ? 0 : Math.max(0, c.unreadCount || 0) + 1,
+                unreadCount: isThisChatCurrentlyOpen
+                  ? 0
+                  : (authoritativeUnreadCount ?? (alreadyExists ? Math.max(1, c.unreadCount || 0) : Math.max(0, c.unreadCount || 0) + 1)),
                 isMarkedUnread: false,
                 hasMention: isThisChatCurrentlyOpen
                   ? false
@@ -3246,7 +3586,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       : [
           {
             ...chat,
-            unreadCount: isThisChatCurrentlyOpen ? 0 : Math.max(0, chat.unreadCount || 0) || 1,
+            unreadCount: isThisChatCurrentlyOpen ? 0 : (authoritativeUnreadCount ?? 1),
             isMarkedUnread: false,
             hasMention: isThisChatCurrentlyOpen
               ? false

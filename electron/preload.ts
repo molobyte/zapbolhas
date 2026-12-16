@@ -339,6 +339,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('wa:chats-loaded', handler);
   },
 
+  onUnreadSync: (callback: (updates: unknown[]) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, updates: unknown[]) => callback(updates);
+    ipcRenderer.on('wa:unread-sync', handler);
+    return () => ipcRenderer.removeListener('wa:unread-sync', handler);
+  },
+
   onMessageReceived: (callback: (payload: unknown) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload);
     ipcRenderer.on('wa:message-received', handler);
