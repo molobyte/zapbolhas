@@ -28,7 +28,14 @@ import {
   formatTypingStatusText,
 } from '../store/useBubbleStore';
 import { useAudioPlaybackStore } from '../store/useAudioPlaybackStore';
-import { GroupParticipant, CHAT_SIZE_CONFIG, ChatBubbleSize, ChatSummary, DEFAULT_AVATAR } from '../types/whatsapp';
+import {
+  GroupParticipant,
+  CHAT_SIZE_CONFIG,
+  ChatBubbleSize,
+  ChatSummary,
+  DEFAULT_AVATAR,
+  QuotedMessage,
+} from '../types/whatsapp';
 import { MessageBubble } from './MessageBubble';
 import { EmojiStickerPicker, PickerTab } from './EmojiStickerPicker';
 import { FormattedText } from './FormattedText';
@@ -64,6 +71,8 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
     typingByChat,
     downloadedFilePromptByChat,
     clearDownloadedFilePrompt,
+    setChatDraft,
+    clearChatDraft,
     replyingTo,
     viewingImage,
     activeReactionDetailsMessage,
@@ -90,7 +99,23 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
     chatFontSize = 13.5,
   } = useBubbleStore();
 
-  const [inputText, setInputText] = useState('');
+  const [inputText, setInputText] = useState<string>(() => {
+    if (!activeChatId) return '';
+    return useBubbleStore.getState().draftsByChat[activeChatId]?.text ?? '';
+  });
+  const [draftOwnerChatId, setDraftOwnerChatId] = useState<string | null>(activeChatId);
+  const draftDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestDraftRef = useRef<{
+    chatId: string | null;
+    text: string;
+    replyingTo: QuotedMessage | null;
+    dirty: boolean;
+  }>({
+    chatId: activeChatId,
+    text: activeChatId ? useBubbleStore.getState().draftsByChat[activeChatId]?.text ?? '' : '',
+    replyingTo,
+    dirty: false,
+  });
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerTab, setPickerTab] = useState<PickerTab>('emoji');
   const [pendingMedia, setPendingMedia] = useState<{
@@ -606,6 +631,129 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
     }
   }, [replyingTo]);
 
+  // Hidrata rascunho (texto + mensagem citada) ao trocar de conversa e garante flush de edições pendentes
+  useLayoutEffect(() => {
+    if (draftDebounceTimerRef.current) {
+      clearTimeout(draftDebounceTimerRef.current);
+      draftDebounceTimerRef.current = null;
+    }
+
+    const pending = latestDraftRef.current;
+    if (pending.dirty && pending.chatId && pending.chatId !== activeChatId) {
+      useBubbleStore.getState().setChatDraft(pending.chatId, pending.text, pending.replyingTo);
+      pending.dirty = false;
+    }
+
+    if (!activeChatId) {
+      if (pending.dirty && pending.chatId) {
+        useBubbleStore.getState().setChatDraft(pending.chatId, pending.text, pending.replyingTo);
+        pending.dirty = false;
+      }
+      setDraftOwnerChatId(null);
+      latestDraftRef.current = {
+        chatId: null,
+        text: '',
+        replyingTo: null,
+        dirty: false,
+      };
+      return;
+    }
+
+    const savedDraft = useBubbleStore.getState().draftsByChat[activeChatId];
+    const nextText = savedDraft?.text ?? '';
+    const nextReply = savedDraft?.replyingTo ?? null;
+
+    setInputText(nextText);
+    setDraftOwnerChatId(activeChatId);
+    setTrackedMentions(new Map());
+
+    const currentStoreReply = useBubbleStore.getState().replyingTo;
+    if (
+      (currentStoreReply?.id ?? null) !== (nextReply?.id ?? null) ||
+      (currentStoreReply?.text ?? null) !== (nextReply?.text ?? null)
+    ) {
+      setReplyingTo(nextReply);
+    }
+
+    latestDraftRef.current = {
+      chatId: activeChatId,
+      text: nextText,
+      replyingTo: nextReply,
+      dirty: false,
+    };
+  }, [activeChatId, setReplyingTo]);
+
+  // Salva rascunho automaticamente com debounce de 200ms durante a digitação ou alteração de resposta
+  useEffect(() => {
+    if (!activeChatId || draftOwnerChatId !== activeChatId) return;
+
+    const existing = useBubbleStore.getState().draftsByChat[activeChatId];
+    const existingText = existing?.text ?? '';
+    const existingReplyId = existing?.replyingTo?.id ?? null;
+    const existingReplyText = existing?.replyingTo?.text ?? null;
+    const nextReplyId = replyingTo?.id ?? null;
+    const nextReplyText = replyingTo?.text ?? null;
+
+    if (
+      existingText === inputText &&
+      existingReplyId === nextReplyId &&
+      existingReplyText === nextReplyText
+    ) {
+      latestDraftRef.current = {
+        chatId: activeChatId,
+        text: inputText,
+        replyingTo,
+        dirty: false,
+      };
+      return;
+    }
+
+    latestDraftRef.current = {
+      chatId: activeChatId,
+      text: inputText,
+      replyingTo,
+      dirty: true,
+    };
+
+    if (draftDebounceTimerRef.current) {
+      clearTimeout(draftDebounceTimerRef.current);
+    }
+
+    const targetChatId = activeChatId;
+    const draftText = inputText;
+    const draftReply = replyingTo;
+
+    draftDebounceTimerRef.current = setTimeout(() => {
+      draftDebounceTimerRef.current = null;
+      setChatDraft(targetChatId, draftText, draftReply);
+      if (latestDraftRef.current.chatId === targetChatId) {
+        latestDraftRef.current.dirty = false;
+      }
+    }, 200);
+
+    return () => {
+      if (draftDebounceTimerRef.current) {
+        clearTimeout(draftDebounceTimerRef.current);
+        draftDebounceTimerRef.current = null;
+      }
+    };
+  }, [activeChatId, draftOwnerChatId, inputText, replyingTo, setChatDraft]);
+
+  // Flush final ao desmontar a janela (ex: minimizar ou fechar o popover antes dos 200ms)
+  useEffect(() => {
+    return () => {
+      if (draftDebounceTimerRef.current) {
+        clearTimeout(draftDebounceTimerRef.current);
+        draftDebounceTimerRef.current = null;
+      }
+      const pending = latestDraftRef.current;
+      if (pending.dirty && pending.chatId) {
+        useBubbleStore.getState().setChatDraft(pending.chatId, pending.text, pending.replyingTo);
+        pending.dirty = false;
+      }
+    };
+  }, []);
+
   // Foco automático no campo de texto ao abrir a conversa ou trocar de chat
   useEffect(() => {
     if (!activeChatId) return;
@@ -807,6 +955,19 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
     setPendingSelectionToolbar(null);
     setPendingMedia(null);
     setPendingCaption('');
+    if (draftDebounceTimerRef.current) {
+      clearTimeout(draftDebounceTimerRef.current);
+      draftDebounceTimerRef.current = null;
+    }
+    if (activeChatId) {
+      latestDraftRef.current = {
+        chatId: activeChatId,
+        text: '',
+        replyingTo: null,
+        dirty: false,
+      };
+      clearChatDraft(activeChatId);
+    }
     setInputText('');
     isAtBottomRef.current = true;
     userHasScrolledUpRef.current = false;
@@ -821,7 +982,7 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
     }, 50);
     await sendMedia(toSend);
     inputRef.current?.focus();
-  }, [pendingMedia, pendingCaption, trackedMentions, isGroupChat, groupParticipants, sendMedia]);
+  }, [pendingMedia, pendingCaption, trackedMentions, isGroupChat, groupParticipants, sendMedia, activeChatId, clearChatDraft]);
 
   const prevPendingMediaRef = useRef(pendingMedia);
   useEffect(() => {
@@ -1672,7 +1833,20 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
       }
     }
 
+    const targetChatId = activeChatId;
+    if (draftDebounceTimerRef.current) {
+      clearTimeout(draftDebounceTimerRef.current);
+      draftDebounceTimerRef.current = null;
+    }
+    latestDraftRef.current = {
+      chatId: targetChatId,
+      text: '',
+      replyingTo: null,
+      dirty: false,
+    };
+
     setInputText('');
+    clearChatDraft(targetChatId);
     setPickerOpen(false);
     setShowMentionPopover(false);
     setSelectionToolbar(null);
@@ -1690,6 +1864,14 @@ export const ChatWindowPopover: React.FC<ChatWindowPopoverProps> = ({
       textForWhatsApp !== textToSend ? textForWhatsApp : undefined,
       mentionedNames.length > 0 ? mentionedNames : undefined
     );
+    if (
+      latestDraftRef.current.chatId === targetChatId &&
+      !latestDraftRef.current.dirty &&
+      !latestDraftRef.current.text.trim() &&
+      !latestDraftRef.current.replyingTo
+    ) {
+      clearChatDraft(targetChatId);
+    }
   };
 
   const handleDownloadImage = async () => {

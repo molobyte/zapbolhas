@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, Pin, Play, Pause, Mic } from 'lucide-react';
+import { X, Pin, Play, Pause, Mic, Pencil } from 'lucide-react';
 import { BubbleItem } from '../types/whatsapp';
 import {
   useBubbleStore,
@@ -35,7 +35,17 @@ export const ContactBubble: React.FC<ContactBubbleProps> = ({
     bubbleBorderOpacity,
     bubbleBorderWidth,
     typingByChat,
+    draftsByChat,
   } = useBubbleStore();
+
+  const draft = draftsByChat[bubble.chatId];
+  const draftText = draft?.text?.trim() || '';
+  const hasDraft = Boolean(draft && (draftText.length > 0 || draft.replyingTo));
+  const draftPreview = draftText
+    ? draftText.replace(/\s+/g, ' ').slice(0, 60)
+    : draft?.replyingTo
+    ? `Respondendo a ${draft.replyingTo.author}`
+    : '';
 
   const typingParticipants = getTypingParticipantsForChat(typingByChat, bubble.chatId);
   const isTypingOrRecording = typingParticipants.length > 0;
@@ -128,6 +138,18 @@ export const ContactBubble: React.FC<ContactBubbleProps> = ({
   const isMerging = mercuryPhase === 'merging';
   const isEmerging = mercuryPhase === 'emerging';
   const isMercuryActive = isMerging || isEmerging;
+  const showMentionBadge = Boolean(
+    !isMercuryActive &&
+      bubble.hasMention &&
+      (bubble.unreadCount > 0 || bubble.isMarkedUnread || bubble.unreadCount === -1) &&
+      !isActive
+  );
+  const showDraftIndicator = !isMercuryActive && !isActive && hasDraft;
+  const draftBadgePositionClass = !showMentionBadge
+    ? '-bottom-[3px] -left-[2px]'
+    : !isTypingOrRecording && !showBubbleAudioControl
+    ? '-top-[3px] -left-[2px]'
+    : '-bottom-[4px] left-[15px]';
 
   return (
     <motion.div
@@ -172,6 +194,8 @@ export const ContactBubble: React.FC<ContactBubbleProps> = ({
         title={
           typingTooltip
             ? `${bubble.name} — ${typingTooltip}`
+            : hasDraft
+            ? `${bubble.name}${bubble.isPinned ? ' (Fixada)' : ''} — Rascunho: ${draftPreview}`
             : `${bubble.name}${bubble.isPinned ? ' (Fixada)' : ''} (Clique direito para opções)`
         }
         style={isMercuryActive ? { borderColor: '#25D366', borderWidth: '2px', borderStyle: 'solid' } : borderStyle}
@@ -320,7 +344,7 @@ export const ContactBubble: React.FC<ContactBubbleProps> = ({
 
       {/* Bolinha de Notificação de Menção no Canto Inferior Esquerdo (@ em #32CAED) */}
       <AnimatePresence>
-        {!isMercuryActive && bubble.hasMention && (bubble.unreadCount > 0 || bubble.isMarkedUnread || bubble.unreadCount === -1) && !isActive && (
+        {showMentionBadge && (
           <motion.span
             key="mention-badge"
             initial={{ scale: 0.5, opacity: 0 }}
@@ -331,6 +355,24 @@ export const ContactBubble: React.FC<ContactBubbleProps> = ({
             className="pointer-events-none absolute -bottom-[3px] -left-[2px] w-[19px] h-[19px] rounded-full bg-[#32CAED] text-[#111B21] text-[11.5px] font-black leading-none flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.55)] border border-[#111B21]/60 z-10 select-none"
           >
             @
+          </motion.span>
+        )}
+      </AnimatePresence>
+
+      {/* Micro-indicador de Rascunho Pendente na Bolha Minimizada */}
+      <AnimatePresence>
+        {showDraftIndicator && (
+          <motion.span
+            key="draft-bubble-indicator"
+            initial={{ scale: 0.4, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            exit={{ scale: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 520, damping: 22 }}
+            title={`Rascunho: ${draftPreview}`}
+            aria-label={`Rascunho pendente: ${draftPreview}`}
+            className={`pointer-events-none absolute ${draftBadgePositionClass} w-[18px] h-[18px] rounded-full bg-[#182229] text-[#25D366] border border-[#25D366]/80 shadow-[0_2px_6px_rgba(0,0,0,0.65)] flex items-center justify-center z-20 select-none`}
+          >
+            <Pencil className="w-[9.5px] h-[9.5px] stroke-[2.4]" />
           </motion.span>
         )}
       </AnimatePresence>

@@ -4,6 +4,7 @@ import {
   ActivePopover,
   BubbleItem,
   ChatBubbleSize,
+  ChatDraft,
   ChatListSize,
   ChatSummary,
   ChatUnreadSyncItem,
@@ -158,6 +159,7 @@ const PINNED_STORAGE_KEY = 'whatsapp-bubbles-pinned-chats-v1';
 const PINNED_METADATA_STORAGE_KEY = 'whatsapp-bubbles-pinned-metadata-v1';
 const UNPINNED_STORAGE_KEY = 'whatsapp-bubbles-unpinned-chats-v1';
 const CHAT_SIZES_STORAGE_KEY = 'whatsapp-bubbles-chat-sizes-v1';
+const DRAFTS_STORAGE_KEY = 'whatsapp-bubbles-drafts-v1';
 
 export interface PinnedChatMeta {
   chatId: string;
@@ -251,6 +253,50 @@ function saveChatSizes(sizes: Record<string, ChatBubbleSize>): void {
   }
 }
 
+function isValidQuotedMessage(val: unknown): val is QuotedMessage {
+  if (!val || typeof val !== 'object') return false;
+  const candidate = val as Record<string, unknown>;
+  return (
+    typeof candidate.id === 'string' &&
+    typeof candidate.author === 'string' &&
+    typeof candidate.text === 'string'
+  );
+}
+
+function loadChatDrafts(): Record<string, ChatDraft> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        const sanitized: Record<string, ChatDraft> = {};
+        for (const [chatId, entry] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!chatId || !entry || typeof entry !== 'object') continue;
+          const draft = entry as Record<string, unknown>;
+          const text = typeof draft.text === 'string' ? draft.text : '';
+          const replyingTo = isValidQuotedMessage(draft.replyingTo) ? draft.replyingTo : null;
+          const updatedAt = typeof draft.updatedAt === 'number' ? draft.updatedAt : Date.now();
+          if (text.trim().length > 0 || replyingTo) {
+            sanitized[chatId] = { text, replyingTo, updatedAt };
+          }
+        }
+        return sanitized;
+      }
+    }
+  } catch {
+    // Ignore localStorage error
+  }
+  return {};
+}
+
+function saveChatDrafts(drafts: Record<string, ChatDraft>): void {
+  try {
+    localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // Ignore localStorage error
+  }
+}
+
 const newlyActiveChatIdsThisSession = new Set<string>();
 const dismissedChatIdsThisSession = new Set<string>();
 const userOpenedChatIdsThisSession = new Set<string>();
@@ -337,6 +383,7 @@ export function moveBubbleToMostRecent(
 const initialSettings = loadUserSettings();
 const initialPinnedChatIds = loadPinnedChatIds();
 const initialChatSizes = loadChatSizes();
+const initialChatDrafts = loadChatDrafts();
 
 interface BubbleStoreState {
   mode: ConnectionMode;
@@ -376,6 +423,7 @@ interface BubbleStoreState {
   unreadBannerByChat: Record<string, UnreadBannerInfo | undefined>;
   typingByChat: Record<string, TypingParticipantInfo[]>;
   downloadedFilePromptByChat: Record<string, DownloadedFilePrompt | undefined>;
+  draftsByChat: Record<string, ChatDraft>;
   replyingTo: QuotedMessage | null;
   viewingImage: ViewingImageState | null;
   savedContacts: SavedContact[];
@@ -395,6 +443,8 @@ interface BubbleStoreState {
   setTypingByChat: (presenceByChat: Record<string, TypingParticipantInfo[]>) => void;
   setDownloadedFilePrompt: (chatId: string, filePath: string, fileName?: string) => void;
   clearDownloadedFilePrompt: (chatId: string) => void;
+  setChatDraft: (chatId: string, text: string, replyingTo?: QuotedMessage | null) => void;
+  clearChatDraft: (chatId: string) => void;
   applyRealWhatsAppChats: (chats: ChatSummary[]) => void;
   applyUnreadSyncUpdates: (updates: ChatUnreadSyncItem[]) => void;
   setMessagesForChat: (chatId: string, messages: FormattedMessage[]) => void;
@@ -637,6 +687,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
   unreadBannerByChat: {},
   typingByChat: {},
   downloadedFilePromptByChat: {},
+  draftsByChat: initialChatDrafts,
   replyingTo: null,
   viewingImage: null,
   activeReactionDetailsMessage: null,
@@ -792,6 +843,53 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       const next = { ...state.downloadedFilePromptByChat };
       delete next[chatId];
       return { downloadedFilePromptByChat: next };
+    });
+  },
+
+  setChatDraft: (chatId, text, replyingTo = null) => {
+    if (!chatId) return;
+    const normalizedReply = replyingTo ?? null;
+    const hasContent = text.trim().length > 0 || Boolean(normalizedReply);
+
+    set((state) => {
+      const existing = state.draftsByChat[chatId];
+      if (!hasContent) {
+        if (!existing) return state;
+        const next = { ...state.draftsByChat };
+        delete next[chatId];
+        saveChatDrafts(next);
+        return { draftsByChat: next };
+      }
+
+      const sameText = existing?.text === text;
+      const sameReply =
+        (existing?.replyingTo?.id ?? null) === (normalizedReply?.id ?? null) &&
+        (existing?.replyingTo?.text ?? null) === (normalizedReply?.text ?? null);
+      if (existing && sameText && sameReply) {
+        return state;
+      }
+
+      const next: Record<string, ChatDraft> = {
+        ...state.draftsByChat,
+        [chatId]: {
+          text,
+          replyingTo: normalizedReply,
+          updatedAt: Date.now(),
+        },
+      };
+      saveChatDrafts(next);
+      return { draftsByChat: next };
+    });
+  },
+
+  clearChatDraft: (chatId) => {
+    if (!chatId) return;
+    set((state) => {
+      if (!state.draftsByChat[chatId]) return state;
+      const next = { ...state.draftsByChat };
+      delete next[chatId];
+      saveChatDrafts(next);
+      return { draftsByChat: next };
     });
   },
 
@@ -1933,6 +2031,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
     savePinnedChatIds([]);
     savePinnedChatMeta({});
     saveUnpinnedChatIds([]);
+    saveChatDrafts({});
     set({
       waStatus: 'initializing',
       qrDataUrl: null,
@@ -1942,6 +2041,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       pinnedChatIds: [],
       messagesByChat: {},
       unreadBannerByChat: {},
+      draftsByChat: {},
       activeChatId: null,
       replyingTo: null,
       viewingImage: null,
@@ -2365,13 +2465,14 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
     const updatedChats = chats.map((c) =>
       c.id === chatId ? { ...c, unreadCount: 0, isMarkedUnread: false, hasMention: false } : c
     );
+    const savedDraft = get().draftsByChat[chatId];
 
     set({
       activeBubbles: updatedBubbles,
       chats: updatedChats,
       activePopover: 'chat-window',
       activeChatId: chatId,
-      replyingTo: null,
+      replyingTo: savedDraft?.replyingTo ?? null,
       viewingImage: null,
       activeReactionDetailsMessage: null,
       unreadBannerByChat: {
@@ -2520,13 +2621,14 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
     const updatedChats = chats.map((c) =>
       c.id === chatId ? { ...c, unreadCount: 0, isMarkedUnread: false, hasMention: false } : c
     );
+    const savedDraft = get().draftsByChat[chatId];
 
     set({
       activeBubbles: updatedBubbles,
       chats: updatedChats,
       activePopover: 'chat-window',
       activeChatId: chatId,
-      replyingTo: null,
+      replyingTo: savedDraft?.replyingTo ?? null,
       viewingImage: null,
       activeReactionDetailsMessage: null,
       unreadBannerByChat: {
@@ -2989,6 +3091,14 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       b.chatId === activeChatId ? { ...b, lastActivity: now } : b
     );
 
+    const currentDrafts = get().draftsByChat;
+    let nextDrafts = currentDrafts;
+    if (currentDrafts[activeChatId]) {
+      nextDrafts = { ...currentDrafts };
+      delete nextDrafts[activeChatId];
+      saveChatDrafts(nextDrafts);
+    }
+
     set({
       messagesByChat: {
         ...messagesByChat,
@@ -3000,6 +3110,7 @@ export const useBubbleStore = create<BubbleStoreState>((set, get) => ({
       },
       activeBubbles: updatedActiveBubbles,
       chats: updatedChats,
+      draftsByChat: nextDrafts,
       replyingTo: null,
     });
 

@@ -37,6 +37,14 @@ export interface QuotedMessage {
   fromMe?: boolean;
 }
 
+export interface ChatDraft {
+  text: string;
+  replyingTo?: QuotedMessage | null;
+  updatedAt: number;
+}
+
+export type ChatListFilter = 'all' | 'unread' | 'mentions' | 'groups' | 'pinned';
+
 export interface SavedContact {
   id: string;
   name: string;

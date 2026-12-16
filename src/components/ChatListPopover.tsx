@@ -22,7 +22,7 @@ import {
   getTypingParticipantsForChat,
   formatTypingStatusText,
 } from '../store/useBubbleStore';
-import { ChatSummary, SavedContact, CHAT_LIST_SIZE_CONFIG } from '../types/whatsapp';
+import { ChatSummary, SavedContact, CHAT_LIST_SIZE_CONFIG, ChatListFilter } from '../types/whatsapp';
 import { MessageCheckIcon } from './MessageCheckIcon';
 
 function formatElapsedTime(seconds: number): string {
@@ -100,10 +100,12 @@ export const ChatListPopover: React.FC<ChatListPopoverProps> = ({
     chatListSize,
     bubbleScale,
     typingByChat,
+    draftsByChat,
   } = useBubbleStore();
 
   const [view, setView] = React.useState<'chats' | 'contacts'>('chats');
   const [chatSearch, setChatSearch] = React.useState('');
+  const [activeFilter, setActiveFilter] = React.useState<ChatListFilter>('all');
   const [contactSearch, setContactSearch] = React.useState('');
   const [nowTick, setNowTick] = React.useState(() => Date.now());
   const searchInputRef = React.useRef<HTMLInputElement>(null);
@@ -140,6 +142,8 @@ export const ChatListPopover: React.FC<ChatListPopoverProps> = ({
           setContactSearch('');
         } else if (chatSearch) {
           setChatSearch('');
+        } else if (activeFilter !== 'all') {
+          setActiveFilter('all');
         } else {
           useBubbleStore.setState({ activePopover: 'none' });
         }
@@ -149,7 +153,7 @@ export const ChatListPopover: React.FC<ChatListPopoverProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [view, chatSearch]);
+  }, [view, chatSearch, activeFilter]);
 
   const elapsedStageSeconds = Math.max(
     0,
@@ -163,18 +167,59 @@ export const ChatListPopover: React.FC<ChatListPopoverProps> = ({
     stage === 'stalled' ||
     (!isConnectionBroken && !waConnectionDetails?.isConnected && silentSeconds >= 25);
 
-  // Filtragem de conversas na tela principal
+  const filterCounts = React.useMemo(() => {
+    let unread = 0;
+    let mentions = 0;
+    let groups = 0;
+    let pinned = 0;
+
+    for (const chat of chats) {
+      if (chat.unreadCount > 0 || chat.isMarkedUnread || chat.unreadCount === -1) {
+        unread++;
+      }
+      if (chat.hasMention) {
+        mentions++;
+      }
+      if (chat.isGroup) {
+        groups++;
+      }
+      if (chat.isPinned || pinnedChatIds.includes(chat.id)) {
+        pinned++;
+      }
+    }
+
+    return { unread, mentions, groups, pinned };
+  }, [chats, pinnedChatIds]);
+
+  // Filtragem de conversas na tela principal (filtros rápidos + busca textual)
   const filteredChats = React.useMemo(() => {
-    if (!chatSearch.trim()) return chats;
+    const byCategory = chats.filter((chat) => {
+      if (activeFilter === 'unread') {
+        return chat.unreadCount > 0 || Boolean(chat.isMarkedUnread) || chat.unreadCount === -1;
+      }
+      if (activeFilter === 'mentions') {
+        return Boolean(chat.hasMention);
+      }
+      if (activeFilter === 'groups') {
+        return Boolean(chat.isGroup);
+      }
+      if (activeFilter === 'pinned') {
+        return Boolean(chat.isPinned || pinnedChatIds.includes(chat.id));
+      }
+      return true;
+    });
+
+    if (!chatSearch.trim()) return byCategory;
     const q = chatSearch.toLowerCase().trim();
-    return chats.filter((chat) => {
+    return byCategory.filter((chat) => {
       const matchName = chat.name?.toLowerCase().includes(q);
       const matchParent = chat.parentName?.toLowerCase().includes(q);
       const matchMsg = chat.lastMessage?.text?.toLowerCase().includes(q);
       const matchSender = chat.lastMessage?.senderName?.toLowerCase().includes(q);
-      return matchName || matchParent || matchMsg || matchSender;
+      const matchDraft = draftsByChat[chat.id]?.text?.toLowerCase().includes(q);
+      return matchName || matchParent || matchMsg || matchSender || matchDraft;
     });
-  }, [chats, chatSearch]);
+  }, [chats, activeFilter, chatSearch, pinnedChatIds, draftsByChat]);
 
   // Filtragem e deduplicação defensiva de contatos na tela de Nova Conversa
   const filteredContacts = React.useMemo(() => {
@@ -228,6 +273,20 @@ export const ChatListPopover: React.FC<ChatListPopoverProps> = ({
       return (
         <span className="flex items-center gap-1 text-[12.5px] font-medium text-[#25D366] truncate">
           <span className="truncate">{typingText}</span>
+        </span>
+      );
+    }
+
+    const draft = draftsByChat[chat.id];
+    const trimmedDraftText = draft?.text?.trim() || '';
+    if (draft && (trimmedDraftText.length > 0 || draft.replyingTo)) {
+      const previewBody = trimmedDraftText
+        ? trimmedDraftText.replace(/\s+/g, ' ')
+        : `Respondendo a ${draft.replyingTo?.author || 'mensagem'}`;
+      return (
+        <span className="flex items-center gap-1 text-[12.5px] truncate">
+          <span className="text-[#25D366] font-medium shrink-0">Rascunho:</span>
+          <span className="text-[#AEBAC1] truncate">{previewBody}</span>
         </span>
       );
     }
@@ -346,6 +405,65 @@ export const ChatListPopover: React.FC<ChatListPopoverProps> = ({
                 </button>
               )}
             </div>
+
+            {!isLoadingChats && (
+              <div
+                role="tablist"
+                aria-label="Filtros rápidos de conversas"
+                className="flex flex-wrap items-center gap-1 pt-0.5"
+              >
+                {(
+                  [
+                    { id: 'all', label: 'Todas' },
+                    { id: 'unread', label: 'Não lidas', count: filterCounts.unread },
+                    { id: 'mentions', label: 'Menções @', count: filterCounts.mentions },
+                    { id: 'groups', label: 'Grupos' },
+                    { id: 'pinned', label: 'Fixadas' },
+                  ] as const
+                ).map((chip) => {
+                  const isSelected = activeFilter === chip.id;
+                  const count = 'count' in chip ? chip.count : 0;
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSelected}
+                      onClick={() => setActiveFilter(chip.id)}
+                      className={`inline-flex items-center gap-1 px-2 py-[3px] rounded-full text-[11px] font-medium leading-tight border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#00A884]/20 text-[#25D366] border-[#00A884]/45'
+                          : 'bg-[#202C33] text-[#AEBAC1] border-transparent hover:bg-[#2A3942] hover:text-[#E9EDEF]'
+                      }`}
+                    >
+                      <span>{chip.label}</span>
+                      {chip.id === 'unread' && count > 0 && (
+                        <span
+                          className={`min-w-[16px] h-[15px] px-1 rounded-full text-[10px] font-bold leading-none inline-flex items-center justify-center ${
+                            isSelected
+                              ? 'bg-[#25D366] text-[#111B21]'
+                              : 'bg-[#25D366]/20 text-[#25D366]'
+                          }`}
+                        >
+                          {count > 99 ? '99+' : count}
+                        </span>
+                      )}
+                      {chip.id === 'mentions' && count > 0 && (
+                        <span
+                          className={`min-w-[16px] h-[15px] px-1 rounded-full text-[10px] font-bold leading-none inline-flex items-center justify-center ${
+                            isSelected
+                              ? 'bg-[#32CAED] text-[#111B21]'
+                              : 'bg-[#32CAED]/20 text-[#32CAED]'
+                          }`}
+                        >
+                          {count > 99 ? '99+' : count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {isLoadingChats ? (
@@ -745,18 +863,43 @@ export const ChatListPopover: React.FC<ChatListPopoverProps> = ({
           ) : filteredChats.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center p-4 text-center">
               <Search className="w-8 h-8 text-[#8696A0]/40 mb-2" />
-              <p className="text-[13px] text-[#8696A0]">Nenhuma conversa encontrada</p>
-              <button
-                type="button"
-                onClick={() => {
-                  setView('contacts');
-                  fetchSavedContacts(chatSearch);
-                }}
-                className="mt-2.5 px-3 py-1.5 rounded-[6px] bg-[#00A884]/20 hover:bg-[#00A884]/30 text-[#00A884] text-[12px] font-medium transition-colors cursor-pointer flex items-center gap-1.5"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Pesquisar nos contatos salvos</span>
-              </button>
+              <p className="text-[13px] text-[#8696A0]">
+                {chatSearch.trim()
+                  ? 'Nenhuma conversa encontrada'
+                  : activeFilter === 'unread'
+                  ? 'Nenhuma conversa não lida'
+                  : activeFilter === 'mentions'
+                  ? 'Nenhuma menção pendente'
+                  : activeFilter === 'groups'
+                  ? 'Nenhum grupo encontrado'
+                  : activeFilter === 'pinned'
+                  ? 'Nenhuma conversa fixada'
+                  : 'Nenhuma conversa encontrada'}
+              </p>
+              <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
+                {activeFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveFilter('all')}
+                    className="px-3 py-1.5 rounded-[6px] bg-[#202C33] hover:bg-[#2A3942] text-[#E9EDEF] text-[12px] font-medium transition-colors cursor-pointer"
+                  >
+                    Ver todas
+                  </button>
+                )}
+                {(chatSearch.trim() || activeFilter === 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setView('contacts');
+                      fetchSavedContacts(chatSearch);
+                    }}
+                    className="px-3 py-1.5 rounded-[6px] bg-[#00A884]/20 hover:bg-[#00A884]/30 text-[#00A884] text-[12px] font-medium transition-colors cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Pesquisar nos contatos salvos</span>
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             /* Lista de Conversas Rolável */
